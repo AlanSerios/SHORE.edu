@@ -189,5 +189,22 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(response.json['status'], 'ok')
         self.assertIn('no-store', response.headers['Cache-Control'])
 
+    def test_worker_starts_once_after_app_initialization(self):
+        with patch.dict(server.os.environ, {'ATTENDANCE_AUTO_TIMEOUT_WORKER': '1'}), \
+                patch.object(server, '_ATTENDANCE_WORKER_STARTED', False), \
+                patch.object(server.threading, 'Thread') as thread:
+            server.start_attendance_worker()
+            server.start_attendance_worker()
+            thread.assert_called_once_with(target=server._attendance_timeout_worker, daemon=True, name='attendance-timeout')
+            thread.return_value.start.assert_called_once()
+
+    def test_gunicorn_initialization_hook_starts_worker(self):
+        import runpy
+        from pathlib import Path
+        config = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'gunicorn.conf.py'))
+        with patch.object(server, 'start_attendance_worker') as start:
+            config['post_worker_init'](object())
+            start.assert_called_once()
+
 
 if __name__ == '__main__': unittest.main()

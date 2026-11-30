@@ -28,6 +28,9 @@ Realtime Database stay in place.
 not check Firebase availability. The page sends one request before loading its JS;
 there is no polling or keep-alive job. PDF libraries load only on PDF export, and
 database collections load when needed instead of ten startup prefetches.
+Gunicorn starts the attendance reconciler in `post_worker_init`, after the app
+module finishes importing. Local `python server.py` starts it explicitly. This
+avoids background credential refresh competing with application initialization.
 
 Render Free still sleeps after 15 minutes without incoming traffic. A wake-up can
 take about a minute even after reducing Python startup work. A paid compute plan

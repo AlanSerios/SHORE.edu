@@ -15,6 +15,9 @@ import urllib.parse
 import urllib.request
 import secrets
 import threading
+# Requests first imports this during Google credential refresh. Initialize it
+# before background and HTTP threads can enter the same lazy-import path.
+import netrc
 from functools import wraps, lru_cache
 import jwt
 from concurrent.futures import ThreadPoolExecutor
@@ -4016,10 +4019,22 @@ def handle_generate_pdf():
         print(f"Error generating PDF: {e}")
         return {"error": str(e)}, 500
 
-if os.environ.get('ATTENDANCE_AUTO_TIMEOUT_WORKER', '1') != '0':
-    threading.Thread(target=_attendance_timeout_worker, daemon=True, name='attendance-timeout').start()
+_ATTENDANCE_WORKER_LOCK = threading.Lock()
+_ATTENDANCE_WORKER_STARTED = False
+
+
+def start_attendance_worker():
+    """Start after application import, never while a WSGI module is initializing."""
+    global _ATTENDANCE_WORKER_STARTED
+    if os.environ.get('ATTENDANCE_AUTO_TIMEOUT_WORKER', '1') == '0':
+        return
+    with _ATTENDANCE_WORKER_LOCK:
+        if not _ATTENDANCE_WORKER_STARTED:
+            threading.Thread(target=_attendance_timeout_worker, daemon=True, name='attendance-timeout').start()
+            _ATTENDANCE_WORKER_STARTED = True
 
 if __name__ == '__main__':
+    start_attendance_worker()
     port = int(os.environ.get('PORT', 5000))
     print("=======================================================")
     print(" SHORE 5.0 Backend Server Running ")
