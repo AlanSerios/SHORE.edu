@@ -7,6 +7,8 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { PageHeader, PageShell } from './ui/page';
+import { rewardImage } from '../utils/rewardImages';
+import { redemptionRequest, clearRedemptionRequest, hasPendingRedemption } from '../utils/redemptionRequest';
 
 const ICONS = {
   Banknote, Cookie, Crown, CupSoda, Flame, Gift, Hexagon, PenTool,
@@ -15,24 +17,25 @@ const ICONS = {
 
 const BUILT_IN_IDS = new Set(['1', '2', '3', '4', '5', '6', 'border_fire', 'border_cyber', 'border_gold', 'border_shore', 'border_nebula']);
 
-const COIN_IMAGE = '/shore-coin.png';
+const COIN_IMAGE = '/rewards/shore-coin-96.webp';
 
 function CoinAmount({ amount, className = '' }) {
   return (
     <span className={`inline-flex items-center gap-1.5 font-semibold tabular-nums ${className}`}>
-      <img src={COIN_IMAGE} alt="" className="h-5 w-5" />
+      <img src={COIN_IMAGE} alt="" width="20" height="20" className="h-5 w-5" />
       {Number(amount || 0).toLocaleString()} <span className="font-normal">coins</span>
     </span>
   );
 }
 
-function RewardArt({ item, large = false }) {
+function RewardArt({ item, large = false, eager = false }) {
   const Icon = ICONS[item.iconType] || Gift;
+  const image = rewardImage(item.imageUrl, large);
 
   return (
     <div className={`flex items-center justify-center overflow-hidden bg-slate-100/70 ${large ? 'h-48' : 'w-28 shrink-0 sm:h-36 sm:w-full'}`}>
       {item.imageUrl ? (
-        <img src={item.imageUrl} alt="" className={`${large ? 'max-h-40 max-w-[75%]' : 'max-h-24 max-w-20 sm:max-h-28 sm:max-w-[72%]'} object-contain`} style={{ imageRendering: 'pixelated' }} />
+        <img {...image} alt="" decoding="async" loading={large || eager ? 'eager' : 'lazy'} className={`${large ? 'max-h-40 max-w-[75%]' : 'max-h-24 max-w-20 sm:max-h-28 sm:max-w-[72%]'} h-auto w-auto object-contain`} style={{ imageRendering: 'pixelated' }} />
       ) : (
         <div className="grid h-20 w-20 place-items-center rounded-2xl bg-blue-50 text-primary">
           <Icon className="h-10 w-10" aria-hidden="true" />
@@ -45,6 +48,9 @@ function RewardArt({ item, large = false }) {
 export default function ShopView({ userEmail, userRole }) {
   const isAdmin = userRole === 'admin';
   const [inventory, setInventory] = useState([]);
+  const [inventoryRevision, setInventoryRevision] = useState('');
+  const [draftRevision, setDraftRevision] = useState('');
+  const purchaseInFlight = useRef(false);
   const [balance, setBalance] = useState(0);
   const [ownedBorders, setOwnedBorders] = useState([]);
   const [equippedBorder, setEquippedBorder] = useState(null);
@@ -111,19 +117,22 @@ export default function ShopView({ userEmail, userRole }) {
     try {
       const responses = await Promise.all([
         fetch('/api/attendance'), fetch('/api/recitations'), fetch('/api/inventory'),
-        fetch('/api/purchases'), fetch('/api/users'),
+        fetch('/api/purchases'), fetch('/api/users/me'),
       ]);
 
       if (responses.some((response) => !response.ok)) throw new Error('Shop information is unavailable.');
 
       const [attendanceData, recitationsData, inventoryData, purchasesData, usersData] = await Promise.all(responses.map((response) => response.json()));
       const items = Array.isArray(inventoryData.inventory) ? inventoryData.inventory : [];
-      const currentUser = (usersData.users || []).find((user) => user.email === userEmail);
-      const checkIns = (attendanceData.attendance || []).filter((entry) => entry.email === userEmail && entry.type === 'Time In').length;
-      const recitationPoints = (recitationsData.recitations || []).filter((entry) => entry.studentEmail === userEmail).reduce((sum, entry) => sum + Number(entry.score || 0), 0);
-      const spent = (purchasesData.purchases || []).filter((purchase) => purchase.studentEmail === userEmail).reduce((sum, purchase) => sum + Number(purchase.price || 0), 0);
+      const currentUser = usersData.user;
+      const account = String(userEmail || '').trim().toLowerCase();
+      const matchesAccount = (email) => String(email || '').trim().toLowerCase() === account;
+      const checkIns = (attendanceData.attendance || []).filter((entry) => matchesAccount(entry.email) && entry.type === 'Time In').length;
+      const recitationPoints = (recitationsData.recitations || []).filter((entry) => matchesAccount(entry.studentEmail)).reduce((sum, entry) => sum + Number(entry.score || 0), 0);
+      const spent = (purchasesData.purchases || []).filter((purchase) => matchesAccount(purchase.studentEmail)).reduce((sum, purchase) => sum + Number(purchase.price || 0), 0);
 
       setInventory(items);
+      setInventoryRevision(inventoryData.revision || '');
       setBalance(Math.max(0, checkIns * 10 + recitationPoints * 5 - spent));
       setOwnedBorders(currentUser?.ownedBorders || []);
       setEquippedBorder(currentUser?.equippedBorder || null);
@@ -147,7 +156,11 @@ export default function ShopView({ userEmail, userRole }) {
   const openInventory = (event) => {
     openerRef.current = event.currentTarget;
 
-    if (!hasInventoryDraft) setEditInventory(inventory.map((item) => ({ ...item })));
+    if (!hasInventoryDraft) {
+      setEditInventory(inventory.map((item) => ({ ...item })));
+      setDraftRevision(inventoryRevision);
+    }
+
     setInventoryError('');
     setIsEditing(true);
   };
@@ -163,25 +176,31 @@ export default function ShopView({ userEmail, userRole }) {
   const confirmPurchase = async () => {
     const item = selectedItem;
 
-    if (!item || isPurchasing) return;
+    if (!item || purchaseInFlight.current) return;
 
-    if (!isAdmin && balance < Number(item.price)) return;
+    if (!isAdmin && balance < Number(item.price) && !hasPendingRedemption(userEmail, item.id)) return;
 
+    purchaseInFlight.current = true;
     setIsPurchasing(true);
 
     try {
       const response = await fetch('/api/inventory/purchase', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userEmail, itemId: item.id }),
+        body: JSON.stringify({ userEmail, itemId: item.id, requestId: redemptionRequest(userEmail, item.id) }),
       });
 
       const data = await response.json().catch(() => ({}));
 
-      if (!response.ok || !data.success) throw new Error(data.error || 'Redemption failed. Please try again.');
+      if (!response.ok || !data.success) {
+        if (response.status >= 400 && response.status < 500) clearRedemptionRequest(userEmail, item.id);
+        throw new Error(data.error || 'Could not confirm redemption. Retry to check the same request.');
+      }
 
-      setInventory((current) => current.map((entry) => String(entry.id) === String(item.id) ? { ...entry, stock: Math.max(0, Number(entry.stock) - 1) } : entry));
-      setBalance((current) => Math.max(0, current - Number(item.price)));
+      if (data.item) setInventory((current) => current.map((entry) => String(entry.id) === String(item.id) ? data.item : entry));
+
+      if (Number.isFinite(data.balance)) setBalance(data.balance);
+      clearRedemptionRequest(userEmail, item.id);
 
       if (item.itemType === 'border') setOwnedBorders((current) => [...new Set([...current, item.id])]);
       setSelectedItem(null);
@@ -190,6 +209,7 @@ export default function ShopView({ userEmail, userRole }) {
     } catch (error) {
       toast.error(error.message || 'Redemption failed. Please try again.');
     } finally {
+      purchaseInFlight.current = false;
       setIsPurchasing(false);
     }
   };
@@ -253,7 +273,7 @@ export default function ShopView({ userEmail, userRole }) {
     try {
       const response = await fetch('/api/inventory', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'If-Match': `"${draftRevision}"` },
         body: JSON.stringify(cleaned),
       });
 
@@ -261,8 +281,11 @@ export default function ShopView({ userEmail, userRole }) {
 
       if (!response.ok || !data.success) throw new Error(data.error || 'Could not save inventory.');
 
-      setInventory(cleaned);
-      setEditInventory(cleaned.map((item) => ({ ...item })));
+      const saved = data.inventory || cleaned;
+      setInventory(saved);
+      setInventoryRevision(data.revision || '');
+      setDraftRevision(data.revision || '');
+      setEditInventory(saved.map((item) => ({ ...item })));
       setIsEditing(false);
       requestAnimationFrame(() => openerRef.current?.focus());
       toast.success('Inventory updated.');
@@ -276,7 +299,7 @@ export default function ShopView({ userEmail, userRole }) {
   const physicalItems = inventory.filter((item) => item.itemType !== 'border');
   const borderItems = inventory.filter((item) => item.itemType === 'border');
 
-  const renderItem = (item) => {
+  const renderItem = (item, index) => {
     const isBorder = item.itemType === 'border';
     const isOwned = isBorder && ownedBorders.some((id) => String(id) === String(item.id));
     const isEquipped = isBorder && String(equippedBorder) === String(item.id);
@@ -285,7 +308,7 @@ export default function ShopView({ userEmail, userRole }) {
     return (
       <li key={item.id}>
         <article className="flex h-full overflow-hidden rounded-xl border border-border bg-white transition-shadow hover:shadow-md sm:flex-col">
-          <RewardArt item={item} />
+          <RewardArt item={item} eager={!isBorder && index < 3} />
           <div className="flex min-w-0 flex-1 flex-col p-3 sm:p-5">
             <div className="flex items-start justify-between gap-3">
               <h3 className="text-base font-bold leading-snug text-fg">{item.name}</h3>
@@ -402,7 +425,7 @@ export default function ShopView({ userEmail, userRole }) {
               <div className="border-t border-border bg-white px-4 py-3 sm:px-6">
                 {inventoryError && <p role="alert" className="mb-2 text-sm font-medium text-red-600">{inventoryError}</p>}
                 <div className="flex items-center justify-between gap-2">
-                  <button type="button" onClick={() => { setEditInventory(inventory.map((item) => ({ ...item }))); setInventoryError(''); }} disabled={!hasInventoryDraft || savingInventory} className="min-h-11 text-sm font-semibold text-muted disabled:opacity-50">Discard draft</button>
+                  <button type="button" onClick={async () => { if (await loadShop()) { setEditInventory([]); setIsEditing(false); } else setInventoryError('Could not refresh inventory. Your draft is still here.'); }} disabled={!hasInventoryDraft || savingInventory} className="min-h-11 text-sm font-semibold text-muted disabled:opacity-50">Discard draft</button>
                   <div className="flex items-center gap-2">
                     <button type="button" onClick={closeModal} disabled={savingInventory} className="min-h-11 rounded-lg px-3 text-sm font-semibold text-muted">Close</button>
                     <button type="button" onClick={saveInventory} disabled={!hasInventoryDraft || savingInventory} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white disabled:opacity-50">{savingInventory && <Loader2 className="h-4 w-4 animate-spin" />} Save changes</button>
@@ -441,9 +464,9 @@ export default function ShopView({ userEmail, userRole }) {
                   {selectedItem.itemType === 'border' && ownedBorders.some((id) => String(id) === String(selectedItem.id)) ? (
                     <button type="button" onClick={() => equipBorder(selectedItem)} disabled={String(equippedBorder) === String(selectedItem.id) || Boolean(equippingId)} className="min-h-11 rounded-lg bg-primary px-4 text-sm font-semibold text-white disabled:opacity-50">{String(equippedBorder) === String(selectedItem.id) ? 'Equipped' : equippingId ? 'Equipping…' : 'Equip border'}</button>
                   ) : (
-                    <button type="button" onClick={confirmPurchase} disabled={isPurchasing || Number(selectedItem.stock) <= 0 || (!isAdmin && balance < Number(selectedItem.price))} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
+                    <button type="button" onClick={confirmPurchase} disabled={isPurchasing || (!hasPendingRedemption(userEmail, selectedItem.id) && (Number(selectedItem.stock) <= 0 || (!isAdmin && balance < Number(selectedItem.price))))} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
                       {isPurchasing && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                      {Number(selectedItem.stock) <= 0 ? 'Out of stock' : !isAdmin && balance < Number(selectedItem.price) ? 'Not enough coins' : isPurchasing ? 'Redeeming…' : isAdmin ? 'Redeem as admin' : 'Confirm redemption'}
+                      {isPurchasing ? 'Redeeming…' : hasPendingRedemption(userEmail, selectedItem.id) ? 'Retry redemption' : Number(selectedItem.stock) <= 0 ? 'Out of stock' : !isAdmin && balance < Number(selectedItem.price) ? 'Not enough coins' : isAdmin ? 'Redeem as admin' : 'Confirm redemption'}
                     </button>
                   )}
                 </div>

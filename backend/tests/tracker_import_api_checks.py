@@ -1,6 +1,7 @@
 import copy
 import json
 import unittest
+import threading
 from unittest.mock import patch
 
 import firebase_admin
@@ -55,27 +56,38 @@ def stored_record(name, total=0, email=''):
 
 
 class FakeReference:
-    def __init__(self, store, key):
+    def __init__(self, store, key, lock=None):
         self.store = store
         self.key = key
+        self.lock = lock or threading.RLock()
 
     def get(self):
-        return copy.deepcopy(self.store.get(self.key))
+        return copy.deepcopy(self.store if self.key == '/' else self.store.get(self.key))
+
+    def set(self, value):
+        with self.lock:
+            self.store[self.key] = copy.deepcopy(value)
 
     def transaction(self, callback):
-        result = callback(copy.deepcopy(self.store.get(self.key)))
-        if not isinstance(result, str):
-            raise ValueError("Tracker writes must use the Firebase JSON string format")
-        self.store[self.key] = copy.deepcopy(result)
-        return copy.deepcopy(result)
+        with self.lock:
+            result = callback(self.get())
+            if self.key == 'tracker_data' and not isinstance(result, str):
+                raise ValueError("Tracker writes must use the Firebase JSON string format")
+            if self.key == '/':
+                self.store.clear()
+                self.store.update(copy.deepcopy(result))
+            else:
+                self.store[self.key] = copy.deepcopy(result)
+            return copy.deepcopy(result)
 
 
 class FakeDatabase:
     def __init__(self):
         self.store = {}
+        self.lock = threading.RLock()
 
     def reference(self, key):
-        return FakeReference(self.store, key)
+        return FakeReference(self.store, key, self.lock)
 
 
 class TrackerImportApiTests(unittest.TestCase):

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -39,6 +40,7 @@ class TrackerApi:
         self.pre = {}
         self.revision = "initial"
         self.post_body = None
+        self.fail_read = False
 
     def route_for(self, user):
         session_user = {"value": user}
@@ -47,8 +49,16 @@ class TrackerApi:
             request = route.request
             path = urlparse(request.url).path
 
+            if path == "/api/users/me/onboarding":
+                return route.fulfill(json={"preferences": {
+                    "schoolInterests": ["USTP"], "scholarshipInterests": ["SM"],
+                    "applicationStage": "exploring", "completedAt": "2026-11-30",
+                }})
+
             if path == "/api/tracker_data" and request.method == "POST":
                 payload = request.post_data_json
+                if payload.get('revision') != self.revision:
+                    return route.fulfill(status=409, json={'error':'Saved tracker changed. Refresh before importing.'})
                 self.post_body = payload
                 updated = {}
 
@@ -105,6 +115,8 @@ class TrackerApi:
                 return route.fulfill(json={"success": True, "user": login_user, "token": "browser-test-beta-token"})
 
             if path == "/api/tracker_data":
+                if self.fail_read:
+                    return route.fulfill(status=503,json={'error':'Fixture outage'})
                 response_pre = self.pre
                 current_user = session_user["value"]
 
@@ -137,14 +149,14 @@ class TrackerApi:
         return fulfill
 
 
-def open_as(context, user, api):
+def open_as(context, user, api, view='dashboard'):
     context.add_init_script(
         "localStorage.setItem('shore_user', " + json.dumps(json.dumps(user)) + ");"
         "localStorage.setItem('shore_token', 'tracker-flow-browser-check');"
     )
     page = context.new_page()
     page.route("**/api/**", api.route_for(user))
-    page.goto(BASE_URL + "/#dashboard", wait_until="networkidle")
+    page.goto(BASE_URL + "/#" + view, wait_until="networkidle")
     return page
 
 
@@ -183,7 +195,7 @@ def main():
             selector.wait_for()
             options = selector.locator("option").all_text_contents()
             assert options == ["Select Student (2)", "Alpha Applicant", "Beta Applicant"], options
-            admin_total = admin_page.get_by_role("button", name="Open total score details")
+            admin_total = admin_page.get_by_role("button", name=re.compile("Total Score"))
             admin_total.wait_for()
             assert "160" in admin_total.inner_text()
             assert "/ 160" in admin_total.inner_text()
@@ -194,7 +206,7 @@ def main():
             with tempfile.TemporaryDirectory() as screenshot_dir:
                 admin_page.screenshot(path=str(Path(screenshot_dir) / "admin-dashboard.png"), full_page=True)
 
-            admin_page.get_by_role("button", name="Open profile options").click()
+            admin_page.get_by_role("button", name="Open account menu").click()
             admin_page.get_by_role("menuitem", name="Sign Out").click()
             admin_page.get_by_role("heading", name="Welcome Back").wait_for()
             assert "Alpha Applicant" not in admin_page.locator("body").inner_text()
@@ -208,7 +220,7 @@ def main():
             student_context = browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
             student = open_as(student_context, {"name": "Beta Applicant", "email": "beta@example.com", "role": "student"}, api)
             student.on("pageerror", lambda error: page_errors.append(str(error)))
-            student_total = student.get_by_role("button", name="Open total score details")
+            student_total = student.get_by_role("button", name=re.compile("Total Score"))
             student_total.wait_for()
             assert "0" in student_total.inner_text()
             assert "/ 160" in student_total.inner_text()
@@ -224,10 +236,27 @@ def main():
             assert "Alpha Applicant" not in outsider.locator("body").inner_text()
             assert "Beta Applicant" not in outsider.locator("body").inner_text()
 
+            # A direct Manage Class visit has no eager tracker fetch. Opening import
+            # must check the current revision, and an outage must keep the file safe.
+            api.revision='published-after-review'
+            direct_context=browser.new_context(viewport={'width':1024,'height':768},service_workers='block')
+            direct=open_as(direct_context,admin,api,view='manageclass')
+            api.fail_read=True
+            direct.get_by_role('button',name='Import Scores',exact=True).click()
+            direct.locator("input[aria-label='Choose pre-test score workbook']").set_input_files(str(workbook_path))
+            direct.get_by_text('2 scored students found',exact=False).wait_for()
+            retry=direct.get_by_role('button',name='Retry Saved Results',exact=True)
+            retry.wait_for()
+            assert direct.get_by_role('button',name='Import 2 results',exact=True).is_disabled()
+            api.fail_read=False
+            retry.click()
+            direct.get_by_role('button',name='Import 2 results',exact=True).click()
+            direct.get_by_role('heading',name='Cohort Analytics').wait_for()
+            assert api.post_body['revision']=='published-after-review',api.post_body
             assert not page_errors, page_errors
             browser.close()
 
-        print("Tracker dashboard flow passed: admin upload, roster isolation, same-tab account switch, own-score view, off-sheet empty state, and mobile layout.")
+        print("Tracker dashboard flow passed: admin upload, roster isolation, same-tab account switch, own-score view, off-sheet empty state, mobile layout, direct Manage Class import revision, outage guard and retained-file retry.")
     finally:
         workbook_path.unlink(missing_ok=True)
 

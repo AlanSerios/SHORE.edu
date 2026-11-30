@@ -59,6 +59,8 @@ desktop.ini
 *.pdf
 !frontend/public/*.pdf
 test_*
+!backend/tests/test_attendance_api.py
+!backend/tests/test_attendance_sessions.py
 downloaded_tracker_data.json
 scratch/
 .impeccable/

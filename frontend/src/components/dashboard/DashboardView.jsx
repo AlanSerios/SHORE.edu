@@ -200,9 +200,11 @@ export default function DashboardView({
           className="mb-4 sm:mb-6"
           title="Dashboard"
           description={
-            selectedStudent
-              ? `Diagnostic scores and progress for ${selectedStudent}`
-              : 'Diagnostic assessment scores, cohort benchmarks, and academic growth'
+            <span className="block min-h-[2lh] sm:min-h-0">
+              {selectedStudent
+                ? `Diagnostic scores and progress for ${selectedStudent}`
+                : 'Diagnostic assessment scores, cohort benchmarks, and academic growth'}
+            </span>
           }
           actions={
             <>
@@ -231,7 +233,7 @@ export default function DashboardView({
         />
 
         {/* Student and Report Selection Controls */}
-        {students.length > 0 && (
+        {(students.length > 0 || dataLoadState === 'loading') && (
           <section className="mb-6 rounded-2xl border border-border bg-card p-3 sm:p-3.5 shadow-xs" aria-label="Dashboard controls">
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
               <div className="flex flex-col md:flex-row items-stretch md:items-center gap-3">
@@ -243,11 +245,12 @@ export default function DashboardView({
                     </div>
                     <select
                       value={selectedStudent}
+                      disabled={dataLoadState === 'loading'}
                       onChange={e => setSelectedStudent(e.target.value)}
                       aria-label="Select student for analytics"
                       className="appearance-none w-full bg-canvas border border-border hover:border-slate-300 rounded-xl pl-10 pr-9 py-2.5 min-h-[44px] text-xs sm:text-sm font-semibold text-fg focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all cursor-pointer shadow-xs touch-manipulation"
                     >
-                      <option value="" disabled>Select Student ({students.length})</option>
+                      <option value="" disabled>{dataLoadState === 'loading' ? 'Loading Students…' : `Select Student (${students.length})`}</option>
                       {students.map(name => (
                         <option key={name} value={name}>{name}</option>
                       ))}
@@ -293,8 +296,8 @@ export default function DashboardView({
                   })}
                 </div>
               </div>
-              {reportType === 'both' && stats && !stats.preVsPostData && (
-                <p className="text-xs text-muted">Progress needs both tests. Showing {stats.activeType === 'post' ? 'post-test' : 'pre-test'} scores.</p>
+              {reportType === 'both' && (dataLoadState === 'loading' || (stats && !stats.preVsPostData)) && (
+                <p className={cn('text-xs text-muted', dataLoadState === 'loading' && 'invisible')} aria-hidden={dataLoadState === 'loading'}>Progress needs both tests. Showing {stats?.activeType === 'post' ? 'post-test' : 'pre-test'} scores.</p>
               )}
             </div>
           </section>

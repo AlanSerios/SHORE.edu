@@ -1,4 +1,4 @@
-const CACHE_NAME = 'shore-skwela-v1.1';
+const CACHE_NAME = 'shore-skwela-v1.2';
 
 const OFFLINE_URL = '/';
 
@@ -49,27 +49,12 @@ self.addEventListener('fetch', (event) => {
   // Ignore non-HTTP/HTTPS and socket/stream schemes
   if (!request.url.startsWith('http')) return;
 
-  // 1. API GET requests: Network-First with Offline Cache Fallback
-  if (url.pathname.startsWith('/api/') && request.method === 'GET') {
+  // Account data and current stock must not fall back to another session's cache.
+  if (url.pathname.startsWith('/api/')) {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response && response.status === 200) {
-            const responseClone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put(request, responseClone);
-            });
-          }
-
-          return response;
-        })
+      fetch(request, url.pathname.startsWith('/api/avatars/') ? {} : { cache: 'no-store' })
         .catch(async () => {
-          console.log('[SW] Network failed. Serving cached API response for:', url.pathname);
-          const cached = await caches.match(request);
-
-          if (cached) return cached;
-
-          return new Response(JSON.stringify({ error: 'Offline mode: No cached data available.' }), {
+          return new Response(JSON.stringify({ error: 'You are offline. Reconnect and retry.' }), {
             status: 503,
             headers: { 'Content-Type': 'application/json' }
           });

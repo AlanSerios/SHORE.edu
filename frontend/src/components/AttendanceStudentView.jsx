@@ -5,6 +5,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { cn } from '../utils';
 import QRPassModal from './settings/QRPassModal';
 import { PageHeader } from './ui/page';
+import { attendanceEmail } from '../utils/attendanceEmail';
 
 const AttendanceStudentView = ({ userEmail, userName }) => {
   const [attendance, setAttendance] = useState([]);
@@ -25,7 +26,7 @@ const AttendanceStudentView = ({ userEmail, userName }) => {
       if (!response.ok || !Array.isArray(data.attendance)) throw new Error('Could not load attendance. Check your connection and try again.');
 
       setGlobalEvents(new Set(data.attendance.map(log => log.event)));
-      setAttendance(data.attendance.filter(log => log.email === userEmail).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)));
+      setAttendance(data.attendance.filter(log => attendanceEmail(log.email) === attendanceEmail(userEmail)).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)));
     } catch {
       setLoadError('Could not load attendance. Check your connection and try again.');
     } finally {

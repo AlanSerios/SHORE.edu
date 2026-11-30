@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import * as motion from 'framer-motion/m';
+import { AnimatePresence } from 'framer-motion';
 import { WifiOff, Wifi } from 'lucide-react';
 
 export default function OfflineIndicator() {

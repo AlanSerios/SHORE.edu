@@ -43,6 +43,8 @@ function httpsLink(value) {
 export default function ScholarshipsView({ userEmail, userRole }) {
   const [scholarships, setScholarships] = useState([]);
   const [trackedScholarships, setTrackedScholarships] = useState([]);
+  const trackingRequest = useRef(false);
+  const [trackingPending, setTrackingPending] = useState(false);
   const [vaultDocs, setVaultDocs] = useState([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -121,9 +123,11 @@ export default function ScholarshipsView({ userEmail, userRole }) {
 
   const fetchUserTrackedScholarships = async () => {
     try {
-      const res = await fetch('/api/users');
+      const res = await fetch('/api/users/me');
+
+      if (!res.ok) throw new Error('Could not load your tracked scholarships.');
       const data = await res.json();
-      const currentUser = (data.users || []).find(u => u.email === userEmail);
+      const currentUser = data.user;
 
       if (currentUser && currentUser.appliedScholarships) {
         setTrackedScholarships(currentUser.appliedScholarships || []);
@@ -188,6 +192,8 @@ export default function ScholarshipsView({ userEmail, userRole }) {
   };
 
   const handleTrackScholarship = async (scholarship) => {
+    if (trackingRequest.current) return;
+
     if (!userEmail) {
       toast.error("Please log in to track scholarships!");
 
@@ -229,7 +235,8 @@ export default function ScholarshipsView({ userEmail, userRole }) {
     };
 
     const updatedTracked = [newTrackedItem, ...trackedScholarships];
-    setTrackedScholarships(updatedTracked);
+    trackingRequest.current = true;
+    setTrackingPending(true);
 
     try {
       const res = await fetch(`/api/users/${userEmail}`, {
@@ -239,12 +246,16 @@ export default function ScholarshipsView({ userEmail, userRole }) {
       });
 
       if (res.ok) {
+        setTrackedScholarships(updatedTracked);
         toast.success(`Added "${scholarship.title}" to your Scholarship Tracker!`);
       } else {
         toast.error("Failed to save to tracker");
       }
     } catch {
       toast.error("Network error saving to tracker");
+    } finally {
+      trackingRequest.current = false;
+      setTrackingPending(false);
     }
   };
 
@@ -677,7 +688,7 @@ export default function ScholarshipsView({ userEmail, userRole }) {
                 </button>
                 <button
                   onClick={() => handleTrackScholarship(scholarship)}
-                  disabled={isTracked}
+                  disabled={isTracked || trackingPending}
                   className={`ml-auto inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-2 text-sm font-semibold transition-colors ${
                     isTracked 
                       ? 'cursor-default text-emerald-700'

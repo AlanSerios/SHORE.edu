@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { Toaster } from 'sonner';
+import { LazyMotion, domAnimation } from 'framer-motion';
 import App from './App.jsx';
 import './index.css';
 
@@ -88,7 +89,7 @@ class ErrorBoundary extends React.Component {
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <LazyMotion features={domAnimation}><App /></LazyMotion>
     </ErrorBoundary>
     <Toaster toastOptions={{ style: { '--error-text': '#991b1b' } }} position="bottom-right" richColors closeButton theme="light" offset="24px" />
   </React.StrictMode>,

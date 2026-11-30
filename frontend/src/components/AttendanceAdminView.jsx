@@ -1,15 +1,20 @@
 import { PageHeader } from './ui/page';
+import AttendanceChecklist from './AttendanceChecklist';
+import AttendanceViewfinder from './AttendanceViewfinder';
+import AttendanceDatePicker from './AttendanceDatePicker';
+import { attendanceDay, attendanceDateLabel } from '../utils/attendanceDate';
+import { attendanceEmail } from '../utils/attendanceEmail';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  Camera, ChevronDown, Activity, ScanLine, CameraOff, Trash2,
+  ChevronDown, Activity, ScanLine, Trash2,
   TrendingUp, TrendingDown, Minus, BarChart3, Users, ClipboardList,
-  Download, Search, Lightbulb, RefreshCw, AlertCircle
+  Download, Search, Lightbulb, RefreshCw, AlertCircle, ListChecks
 } from 'lucide-react';
 import { cn, downloadCsv } from '../utils';
 import { toast } from 'sonner';
-import jsQR from 'jsqr';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
+
+const AttendanceCharts = React.lazy(() => import('./AttendanceCharts'));
 
 const EVENTS = [
   "Onboarding",
@@ -18,7 +23,7 @@ const EVENTS = [
   "Graduation"
 ];
 
-const fmtTime = (ts) => ts ? new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
+const fmtTime = (ts) => ts ? new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Manila' }) : '—';
 
 const StatusBadge = ({ status }) => {
   const styles = {
@@ -57,14 +62,18 @@ const AttendanceAdminView = () => {
   const [selectedSession, setSelectedSession] = useState('Morning');
   const [selectedType, setSelectedType] = useState('Time In');
   const [isScannerActive, setIsScannerActive] = useState(false);
+  const [isCameraReady, setIsCameraReady] = useState(false);
+  const [cameraFacing, setCameraFacing] = useState('environment');
   const [cameraError, setCameraError] = useState(null);
   const [activeTab, setActiveTab] = useState('scanner');
   const [searchTerm, setSearchTerm] = useState("");
   const [roleFilter, setRoleFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("All");
   const [loadError, setLoadError] = useState('');
-  const [manualEmail, setManualEmail] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const [chosenDate, setChosenDate] = useState('');
+  const recordedDates = useMemo(() => [...new Set(attendance.filter(log => log.event === selectedEvent).map(log => attendanceDay(log.timestamp)).filter(Boolean))].sort().reverse(), [attendance, selectedEvent]);
+  const selectedDate = chosenDate || recordedDates[0] || attendanceDay();
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -72,6 +81,7 @@ const AttendanceAdminView = () => {
   const animFrameRef = useRef(null);
   const cameraReadyTimeoutRef = useRef(null);
   const processingRef = useRef(false);
+  const qrDecoderRef = useRef(null);
   const selectedEventRef = useRef(selectedEvent);
   const selectedSessionRef = useRef(selectedSession);
   const selectedTypeRef = useRef(selectedType);
@@ -93,8 +103,8 @@ const AttendanceAdminView = () => {
 
       if (!attendanceResponse.ok || !usersResponse.ok) throw new Error('Attendance data request failed.');
       const [attData, usrData] = await Promise.all([attendanceResponse.json(), usersResponse.json()]);
-      setAttendance((attData.attendance || []).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)));
-      setUsers(usrData.users || []);
+      setAttendance((attData.attendance || []).map(log => ({ ...log, email: attendanceEmail(log.email) })).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)));
+      setUsers((usrData.users || []).map(user => ({ ...user, email: attendanceEmail(user.email) })));
     } catch {
       setLoadError('Attendance data could not be loaded. Check your connection and try again.');
     } finally {
@@ -117,7 +127,7 @@ const AttendanceAdminView = () => {
   // ── TRACKER DATA ──────────────────────────────────────────
   const trackerData = useMemo(() => {
     const byEmail = {};
-    attendance.filter(l => l.event === selectedEvent).forEach(log => {
+    attendance.filter(l => l.event === selectedEvent && attendanceDay(l.timestamp) === selectedDate).forEach(log => {
       if (!byEmail[log.email]) {
         const { role, name } = getUserInfo(log.email);
         byEmail[log.email] = {
@@ -161,7 +171,7 @@ const AttendanceAdminView = () => {
             : e.morning_in   ? 'Morning Only'
             : e.afternoon_in ? 'Afternoon Only' : 'No Record'
     })).sort((a, b) => a.name.localeCompare(b.name));
-  }, [attendance, selectedEvent, getUserInfo]);
+  }, [attendance, selectedEvent, selectedDate, getUserInfo]);
 
   const filteredTrackerData = useMemo(() => {
     return trackerData.filter(row => {
@@ -227,7 +237,7 @@ const AttendanceAdminView = () => {
       `"${r.name}","${r.email}","${r.role}","${fmtTime(r.morning_in)}","${fmtTime(r.morning_out)}","${fmtTime(r.afternoon_in)}","${fmtTime(r.afternoon_out)}","${r.status}"`
     );
 
-    downloadCsv(`${selectedEvent}_Attendance.csv`, rows, header);
+    downloadCsv(`${selectedEvent}_${selectedDate}_Attendance.csv`, rows, header);
   };
 
   // ── CAMERA LOGIC ──────────────────────────────────────────
@@ -241,19 +251,44 @@ const AttendanceAdminView = () => {
     if (videoRef.current) videoRef.current.srcObject = null;
   }, []);
 
-  const startCamera = useCallback(async () => {
+  const startCamera = useCallback(async (isCancelled) => {
     setCameraError(null);
+    setIsCameraReady(false);
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } } });
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('CameraUnavailable');
+
+      if (!qrDecoderRef.current) qrDecoderRef.current = (await import('jsqr')).default;
+
+      if (isCancelled()) return false;
+      let stream;
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { exact: cameraFacing } } });
+      } catch (error) {
+        // A laptop may only have a front camera. Fall back only if this facing mode is unavailable.
+        if (error.name !== 'OverconstrainedError' || isCancelled()) throw error;
+        stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: cameraFacing } } });
+      }
+
+      // Permission may resolve after Stop or a tab change. Release that stream too.
+      if (isCancelled()) {
+        stream.getTracks().forEach(track => track.stop());
+
+        return false;
+      }
+
       streamRef.current = stream;
 
       if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
 
       return true;
     } catch (err) {
+      if (isCancelled()) return false;
+
       const msg = err.name === 'NotAllowedError' ? "Camera access denied. Please allow permissions."
                 : err.name === 'NotFoundError'    ? "No camera found on your device."
+                : err.message === 'CameraUnavailable' ? 'Open SHORE over HTTPS to use your camera, or use the Checklist tab.'
                 : "Could not start the camera. Please try again.";
 
       setCameraError(msg);
@@ -262,7 +297,7 @@ const AttendanceAdminView = () => {
 
       return false;
     }
-  }, [stopCamera]);
+  }, [stopCamera, cameraFacing]);
 
   const scanLoop = useCallback(() => {
     const video = videoRef.current;
@@ -279,7 +314,7 @@ const AttendanceAdminView = () => {
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'dontInvert' });
+    const code = qrDecoderRef.current(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'dontInvert' });
 
     if (code && !processingRef.current) {
       processingRef.current = true;
@@ -300,13 +335,16 @@ const AttendanceAdminView = () => {
     let cancelled = false;
 
     if (isScannerActive && activeTab === 'scanner') {
-      startCamera().then(started => {
+      startCamera(() => cancelled).then(started => {
         if (!started || cancelled) return;
 
         const check = () => {
           if (cancelled || !streamRef.current) return;
 
-          if (videoRef.current?.readyState >= 2) animFrameRef.current = requestAnimationFrame(scanLoop);
+          if (videoRef.current?.readyState >= 2) {
+            setIsCameraReady(true);
+            animFrameRef.current = requestAnimationFrame(scanLoop);
+          }
           else cameraReadyTimeoutRef.current = setTimeout(check, 100);
         };
 
@@ -361,22 +399,27 @@ const AttendanceAdminView = () => {
 
   handleScanSuccessRef.current = handleScanSuccess;
 
-  const handleDeleteAll = async (logIds) => {
-    if (!logIds || logIds.length === 0) return;
+  const handleDeleteAll = async (row) => {
+    if (isSaving || !row.logIds?.length) return;
 
-    if (!window.confirm(`Delete ${logIds.length} records?`)) return;
+    if (!window.confirm(`Delete attendance for ${row.name}?\n${selectedEvent} · ${attendanceDateLabel(selectedDate)}\nThis removes ${row.logIds.length} records for this day, including Morning and Afternoon. Other dates are kept.`)) return;
+    setChosenDate(selectedDate);
+    setIsSaving(true);
 
     try {
-      const results = await Promise.all(logIds.map(logId => fetch(`/api/attendance/${logId}`, { method: 'DELETE' })));
+      const response = await fetch('/api/attendance/delete-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: row.logIds, event: selectedEvent, date: selectedDate }) });
+      const result = await response.json().catch(() => ({}));
 
-      if (results.some(response => !response.ok)) throw new Error('Some records could not be deleted.');
-      toast.success("Records deleted.");
+      if (!response.ok) throw new Error(result.error || 'Attendance could not be deleted. Please retry.');
+      toast.success(`Attendance removed for ${row.name}.`);
       await fetchAll();
-    } catch { toast.error("Error deleting multiple records."); }
+    } catch (error) { toast.error(error.message || 'Attendance could not be deleted. Please retry.'); }
+    finally { setIsSaving(false); }
   };
 
   const TABS = [
     { id: 'scanner', label: 'Live Scanner',   icon: ScanLine     },
+    { id: 'checklist', label: 'Checklist', icon: ListChecks },
     { id: 'sheet',   label: 'Session Sheet',  icon: ClipboardList },
     { id: 'general', label: 'General Report', icon: Users        },
     { id: 'stats',   label: 'Statistics',     icon: BarChart3    },
@@ -405,7 +448,16 @@ const AttendanceAdminView = () => {
     return `${trendText} Peak attendance was reached during ${maxEvents} with ${max} participants.`;
   }, []);
 
-  const showControls = activeTab === 'scanner' || activeTab === 'sheet';
+  const showControls = activeTab === 'scanner' || activeTab === 'sheet' || activeTab === 'checklist';
+
+  const handleSessionKeyDown = event => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const buttons = event.currentTarget.querySelectorAll('[role="radio"]');
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : selectedSession === 'Morning' ? 1 : 0;
+    buttons[index]?.focus();
+    buttons[index]?.click();
+  };
 
   return (
     <div className="h-full overflow-y-auto bg-canvas overscroll-contain">
@@ -428,28 +480,28 @@ const AttendanceAdminView = () => {
 
         {/* CONTROLS */}
         {showControls && (
-          <section aria-label="Attendance setup" className="bg-white rounded-2xl border border-border p-3 sm:p-4 shadow-sm grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <section aria-label="Attendance setup" className={cn('bg-white rounded-2xl border border-border p-3 sm:p-4 shadow-sm grid gap-3', activeTab === 'scanner' ? 'grid-cols-1 sm:grid-cols-3' : activeTab === 'checklist' ? 'grid-cols-2' : 'grid-cols-1')}>
             {/* Event */}
             <label className="relative block">
-              <span className="mb-1.5 block text-[11px] font-bold tracking-wider text-muted uppercase">Event</span>
-              <select value={selectedEvent} onChange={e => setSelectedEvent(e.target.value)}
+              <span className="mb-1.5 block text-sm font-medium text-fg">Event</span>
+              <select value={selectedEvent} disabled={isSaving} onChange={e => { setSelectedEvent(e.target.value); setChosenDate(''); }}
                 className="min-h-11 w-full appearance-none bg-white border border-border hover:border-borderHover rounded-xl pl-3.5 pr-10 text-sm font-bold text-fg focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/15 transition-colors cursor-pointer">
                 {EVENTS.map(ev => <option key={ev} value={ev}>{ev}</option>)}
               </select>
               <ChevronDown className="absolute right-3 bottom-3.5 w-4 h-4 text-muted pointer-events-none" />
             </label>
             {/* Session */}
-            <label className="relative block">
+            {activeTab === 'checklist' ? <fieldset disabled={isSaving} className="min-w-0"><legend className="mb-1.5 text-sm font-medium text-fg">Session</legend><div role="radiogroup" aria-label="Attendance session" onKeyDown={handleSessionKeyDown} className="grid grid-cols-2 gap-1 rounded-lg bg-canvas">{['Morning', 'Afternoon'].map(session => <button key={session} type="button" role="radio" tabIndex={selectedSession === session ? 0 : -1} aria-checked={selectedSession === session} onClick={() => setSelectedSession(session)} className={cn('min-h-11 min-w-0 rounded-md px-1 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary', selectedSession === session ? 'bg-primary text-white' : 'text-muted hover:text-fg')}>{session}</button>)}</div></fieldset> : <label className={cn('relative block', activeTab === 'sheet' && 'hidden')}>
               <span className="mb-1.5 block text-[11px] font-bold tracking-wider text-muted uppercase">Session</span>
-              <select value={selectedSession} onChange={e => setSelectedSession(e.target.value)}
+              <select value={selectedSession} disabled={isSaving} onChange={e => setSelectedSession(e.target.value)}
                 className="min-h-11 w-full appearance-none bg-white border border-border hover:border-borderHover rounded-xl pl-3.5 pr-10 text-sm font-bold text-fg focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/15 transition-colors cursor-pointer">
                 <option value="Morning">Morning</option>
                 <option value="Afternoon">Afternoon</option>
               </select>
               <ChevronDown className="absolute right-3 bottom-3.5 w-4 h-4 text-muted pointer-events-none" />
-            </label>
+            </label>}
             {/* Action */}
-            <label className="relative block">
+            <label className={cn('relative block', activeTab !== 'scanner' && 'hidden')}>
               <span className="mb-1.5 block text-[11px] font-bold tracking-wider text-muted uppercase">Action</span>
               <select value={selectedType} onChange={e => setSelectedType(e.target.value)}
                 className="min-h-11 w-full appearance-none bg-white border border-border hover:border-borderHover rounded-xl pl-3.5 pr-10 text-sm font-bold text-fg focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/15 transition-colors cursor-pointer">
@@ -458,14 +510,17 @@ const AttendanceAdminView = () => {
               </select>
               <ChevronDown className="absolute right-3 bottom-3.5 w-4 h-4 text-muted pointer-events-none" />
             </label>
+            {(activeTab === 'checklist' || activeTab === 'sheet') && <AttendanceDatePicker value={selectedDate} onChange={setChosenDate} recordedDates={recordedDates} disabled={isSaving || loading} />}
           </section>
         )}
 
         {/* TAB BAR */}
-        <div role="tablist" aria-label="Attendance views" className="grid grid-cols-4 gap-1 p-1 bg-white border border-border rounded-xl shadow-sm">
+        <div role="tablist" aria-label="Attendance views" className="grid grid-cols-5 gap-1 p-1 bg-white border border-border rounded-xl shadow-sm">
           {TABS.map(({ id, label, icon: Icon }) => (
-            <button key={id} role="tab" aria-label={label} aria-selected={activeTab === id} aria-controls={`attendance-panel-${id}`} onClick={() => setActiveTab(id)}
-              className={cn("relative min-h-11 flex items-center justify-center gap-2 px-2 sm:px-4 text-xs sm:text-sm font-bold rounded-lg transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+            <button key={id} role="tab" disabled={isSaving} aria-label={label} aria-selected={activeTab === id} aria-controls={`attendance-panel-${id}`} onClick={() => { setActiveTab(id);
+
+ if (id === 'checklist' || id === 'sheet') fetchAll(); }}
+              className={cn("relative min-h-11 flex flex-col min-[520px]:flex-row items-center justify-center gap-1 min-[520px]:gap-2 px-1 sm:px-4 text-xs sm:text-sm font-bold rounded-lg transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
                 activeTab === id ? "text-primary" : "text-muted hover:bg-canvas hover:text-fg")}>
               {activeTab === id && (
                 <motion.div layoutId="adminTabPill"
@@ -475,104 +530,26 @@ const AttendanceAdminView = () => {
               )}
               <Icon aria-hidden="true" className="w-4 h-4" />
               <span className="hidden min-[520px]:inline">{label}</span>
+              <span className="min-[520px]:hidden">{{ scanner: 'Scan', checklist: 'Checklist', sheet: 'Sheet', general: 'Report', stats: 'Stats' }[id]}</span>
             </button>
           ))}
         </div>
 
         {/* TAB CONTENT */}
         <AnimatePresence mode="wait">
+          {activeTab === 'checklist' && <AttendanceChecklist key={`${selectedEvent}-${selectedSession}-${selectedDate}`} users={users} attendance={attendance} event={selectedEvent} session={selectedSession} date={selectedDate} loading={loading} loadError={loadError} onReload={fetchAll} onBusyChange={setIsSaving} />}
 
           {/* ══════════════ SCANNER TAB ══════════════ */}
           {activeTab === 'scanner' && (
             <motion.div id="attendance-panel-scanner" role="tabpanel" key="scanner" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.18 }}>
-              <div className="bg-white rounded-2xl border border-border shadow-sm mx-auto max-w-3xl overflow-hidden">
-                  <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-border">
-                    <h2 className="text-base font-bold text-fg flex items-center gap-2">
-                      <ScanLine className="w-5 h-5 text-primary" /> Viewfinder
-                    </h2>
-                    {isScannerActive && (
-                      <span className="flex items-center gap-1.5 text-[10px] font-bold text-green-600 bg-green-500/10 px-3 py-1.5 rounded-full uppercase tracking-wider">
-                        <span className="relative flex h-2 w-2">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-75"></span>
-                          <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
-                        </span>
-                        Live
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="min-h-[300px] p-5 sm:p-6 flex flex-col items-center justify-center">
-                    {cameraError ? (
-                      <div className="text-center flex flex-col items-center gap-4">
-                        <CameraOff className="w-12 h-12 text-muted opacity-50" />
-                        <p className="text-sm text-muted max-w-xs">{cameraError}</p>
-                        <button onClick={() => { setCameraError(null); setIsScannerActive(true); }}
-                          className="min-h-11 px-5 bg-primary text-white text-sm font-bold rounded-xl hover:bg-primaryHover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2">
-                          Try Again
-                        </button>
-                      </div>
-                    ) : !isScannerActive ? (
-                      <div className="flex flex-col items-center gap-4 text-center">
-                        <button onClick={() => setIsScannerActive(true)}
-                          className="group min-h-12 inline-flex items-center gap-2.5 rounded-xl bg-primary px-5 text-sm font-bold text-white shadow-sm hover:bg-primaryHover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2">
-                          <Camera className="w-5 h-5" />
-                          Start scanner
-                        </button>
-                        <div>
-                          <p className="text-sm font-semibold text-fg">Ready to scan QR attendance</p>
-                          <p className="mt-1 text-xs text-muted">Camera permission is requested only after you start.</p>
-                        </div>
-                        <p className="text-xs font-medium text-muted">{selectedEvent} · {selectedSession} · {selectedType}</p>
-                      </div>
-                    ) : (
-                      <div className="w-full flex flex-col items-center gap-5">
-                        <div className="w-full aspect-[4/3] rounded-2xl overflow-hidden bg-black border-2 border-black/10 shadow-2xl relative">
-                          <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover block scale-x-[-1]" />
-                          <canvas ref={canvasRef} className="hidden" />
-                          <div className="absolute top-0 left-0 w-full h-0.5 bg-primary/60 shadow-[0_0_12px_4px_rgba(59,130,246,0.4)] animate-[scan_2s_ease-in-out_infinite]" />
-                        </div>
-                          <div className="text-center space-y-1">
-                            <p className="text-xs text-muted font-medium">
-                              <span className="font-bold text-fg">{selectedEvent}</span> • <span className="font-bold text-fg">{selectedSession}</span> • <span className="font-bold text-fg">{selectedType}</span>
-                            </p>
-                            <p className="text-sm font-bold text-fg">
-                              Position the QR code within the frame to scan automatically.
-                            </p>
-                          </div>
-                        <button onClick={() => setIsScannerActive(false)}
-                          className="min-h-11 px-5 bg-canvas hover:bg-border/50 text-fg text-sm font-bold rounded-xl transition-colors">
-                          Deactivate
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  <form
-                    onSubmit={async event => {
-                      event.preventDefault();
-                      const saved = await handleScanSuccess(manualEmail, selectedEvent, selectedSession, selectedType);
-
-                      if (saved) setManualEmail('');
-                    }}
-                    className="border-t border-border bg-canvas/50 px-5 py-4 sm:px-6"
-                  >
-                    <label htmlFor="manual-attendance-email" className="mb-1.5 block text-xs font-bold text-fg">Camera unavailable? Record manually</label>
-                    <div className="flex flex-col gap-2 sm:flex-row">
-                      <input
-                        id="manual-attendance-email"
-                        type="email"
-                        autoComplete="off"
-                        value={manualEmail}
-                        onChange={event => setManualEmail(event.target.value)}
-                        placeholder="student@example.com"
-                        className="min-h-11 min-w-0 flex-1 rounded-xl border border-border bg-white px-3.5 text-sm text-fg outline-none transition-colors placeholder:text-slate-400 focus:border-primary focus:ring-2 focus:ring-primary/15"
-                      />
-                      <button type="submit" disabled={isSaving || !manualEmail.trim()} className="min-h-11 rounded-xl bg-primary px-4 text-sm font-bold text-white transition-colors hover:bg-primaryHover disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2">
-                        {isSaving ? 'Recording…' : `Record ${selectedType}`}
-                      </button>
-                    </div>
-                    <p className="mt-2 text-xs text-muted">Uses {selectedEvent} · {selectedSession} · {selectedType}.</p>
-                  </form>
-              </div>
+              <AttendanceViewfinder
+                active={isScannerActive} ready={isCameraReady} error={cameraError}
+                event={selectedEvent} session={selectedSession} type={selectedType}
+                videoRef={videoRef} canvasRef={canvasRef}
+                facing={cameraFacing} onFacingChange={facing => { setIsCameraReady(false); setCameraFacing(facing); }}
+                onStart={() => { setCameraError(null); setIsCameraReady(false); setIsScannerActive(true); }}
+                onStop={() => setIsScannerActive(false)}
+              />
             </motion.div>
           )}
 
@@ -585,7 +562,7 @@ const AttendanceAdminView = () => {
                     <h2 className="font-bold text-lg text-fg mb-1">
                       {selectedEvent} Attendance
                     </h2>
-                    <p className="text-sm text-muted">Total Records: {filteredTrackerData.length}</p>
+                    <p className="text-sm text-muted">{attendanceDateLabel(selectedDate)} · {filteredTrackerData.length} attendees</p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-3">
@@ -688,7 +665,7 @@ const AttendanceAdminView = () => {
                                 <StatusBadge status={row.status} />
                               </td>
                               <td className="sticky right-0 z-[1] border-l border-border bg-white px-3 py-4 text-center group-hover:bg-canvas">
-                                <button onClick={() => handleDeleteAll(row.logIds)}
+                                <button disabled={isSaving} onClick={() => handleDeleteAll(row)}
                                   className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-bold text-accentRedFg transition-colors hover:bg-accentRed/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                                   title="Delete records" aria-label={`Delete attendance records for ${row.name}`}>
                                   <Trash2 className="h-4 w-4" />
@@ -725,7 +702,7 @@ const AttendanceAdminView = () => {
 
                           <div className="flex items-center justify-between mt-1">
                             <StatusBadge status={row.status} />
-                            <button onClick={() => handleDeleteAll(row.logIds)}
+                            <button disabled={isSaving} onClick={() => handleDeleteAll(row)}
                               className="inline-flex min-h-11 items-center gap-2 rounded-lg px-3 text-xs font-bold text-accentRedFg transition-colors hover:bg-accentRed/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                               aria-label={`Delete attendance records for ${row.name}`}>
                               <Trash2 className="h-4 w-4" /> Delete
@@ -885,83 +862,9 @@ const AttendanceAdminView = () => {
                   </div>
 
                   {statsData.length > 0 && (
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 mt-2">
-                      <div className="h-72 w-full pr-4">
-                        <ResponsiveContainer width="100%" height="100%">
-                          <BarChart data={statsData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                            <defs>
-                              <linearGradient id="barGradient" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="0%" stopColor="#0ea5e9" stopOpacity={1}/>
-                                <stop offset="100%" stopColor="#3b82f6" stopOpacity={0.8}/>
-                              </linearGradient>
-                            </defs>
-                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F3F4F6" />
-                            <XAxis dataKey="event" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#9CA3AF', fontWeight: 500 }} dy={10} />
-                            <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#9CA3AF', fontWeight: 500 }} dx={-10} />
-                            <Tooltip 
-                              cursor={{ fill: '#F8FAFC' }} 
-                              contentStyle={{ 
-                                borderRadius: '12px', 
-                                border: '1px solid #E2E8F0', 
-                                boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.05), 0 4px 6px -4px rgb(0 0 0 / 0.05)',
-                                backgroundColor: 'rgba(255, 255, 255, 0.95)',
-                                backdropFilter: 'blur(8px)',
-                                padding: '12px 16px',
-                                fontWeight: 600
-                              }} 
-                              itemStyle={{ color: '#0F172A', fontWeight: 700 }}
-                            />
-                            <Bar dataKey="attendees" name="Total Attendees" fill="url(#barGradient)" radius={[6, 6, 0, 0]} barSize={40} />
-                          </BarChart>
-                        </ResponsiveContainer>
-                      </div>
-                      <div className="h-72 w-full flex items-center justify-center">
-                        <ResponsiveContainer width="100%" height="100%">
-                          <PieChart>
-                            <Pie
-                              data={statsData}
-                              dataKey="attendees"
-                              nameKey="event"
-                              cx="40%"
-                              cy="50%"
-                              innerRadius={65}
-                              outerRadius={95}
-                              paddingAngle={4}
-                              stroke="none"
-                            >
-                              {statsData.map((entry, index) => (
-                                <Cell key={`cell-${index}`} fill={['#0ea5e9', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981', '#3b82f6', '#f43f5e', '#84cc16', '#14b8a6', '#6366f1'][index % 10]} />
-                              ))}
-                            </Pie>
-                            <Tooltip 
-                              contentStyle={{ 
-                                borderRadius: '12px', 
-                                border: '1px solid #E2E8F0', 
-                                boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.05)',
-                                backgroundColor: 'rgba(255, 255, 255, 0.95)',
-                                backdropFilter: 'blur(8px)',
-                                padding: '12px 16px',
-                                fontWeight: 600
-                              }} 
-                              itemStyle={{ color: '#0F172A', fontWeight: 700 }}
-                            />
-                            <Legend 
-                              layout="vertical" 
-                              verticalAlign="middle" 
-                              align="right"
-                              wrapperStyle={{
-                                paddingLeft: '20px',
-                                fontSize: '12px',
-                                fontWeight: 500,
-                                color: '#475569'
-                              }}
-                              iconType="circle"
-                              iconSize={10}
-                            />
-                          </PieChart>
-                        </ResponsiveContainer>
-                      </div>
-                    </div>
+                    <React.Suspense fallback={<div role="status" className="mt-2 min-h-72 text-sm text-muted">Loading Attendance Charts…</div>}>
+                      <AttendanceCharts statsData={statsData} />
+                    </React.Suspense>
                   )}
 
                   {/* Insights Section */}

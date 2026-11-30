@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
+import * as motion from 'framer-motion/m';
+import { AnimatePresence, useReducedMotion } from 'framer-motion';
 import { Download, X } from 'lucide-react';
 
 export default function PWAInstallBanner() {

@@ -50,6 +50,10 @@ const getProfileImageSrc = user => {
 
   if (/^data:image\/(?:jpeg|png|webp);base64,/i.test(profilePicture)) return profilePicture;
 
+  if (/^\/api\/avatars\/[a-f0-9]{64}$/.test(profilePicture)) return profilePicture;
+
+  if (profilePicture.startsWith('https://')) return profilePicture;
+
   return avatarUrl.startsWith('https://') ? avatarUrl : '';
 };
 

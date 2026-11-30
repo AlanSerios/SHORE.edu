@@ -8,6 +8,8 @@ export default function TrackerImportDialog({
   open,
   draft,
   currentNames = [],
+  currentLoadState = 'success',
+  onRetryCurrent,
   busy = false,
   history = [],
   historyLoading = false,
@@ -45,7 +47,7 @@ export default function TrackerImportDialog({
 
   const hasErrors = Boolean(draft?.errors?.length);
   const importLocked = busy || restoreBusy;
-  const canImport = Boolean(draft?.rows?.length) && !draft?.loading && !hasErrors && !importLocked && (mode !== 'replace' || removedCount === 0 || confirmReplace);
+  const canImport = currentLoadState === 'success' && Boolean(draft?.rows?.length) && !draft?.loading && !hasErrors && !importLocked && (mode !== 'replace' || removedCount === 0 || confirmReplace);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -147,6 +149,11 @@ export default function TrackerImportDialog({
             </header>
 
             <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6">
+              {['idle', 'loading'].includes(currentLoadState) && <p role="status" className="mb-4 text-sm text-muted">Checking saved results…</p>}
+              {currentLoadState === 'error' && <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 text-sm text-accentRedFg">
+                <p>Saved results could not be checked. Your file is ready to retry.</p>
+                <button type="button" onClick={onRetryCurrent} className="min-h-11 rounded-lg border border-border bg-card px-3 font-semibold text-fg">Retry Saved Results</button>
+              </div>}
               <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-slate-900">{draft?.fileName ? <FileName value={draft.fileName} /> : 'Choose a completed score sheet'}</p>

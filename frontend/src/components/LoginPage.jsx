@@ -2,6 +2,14 @@ import React from "react";
 import { AuthFormSplitScreen } from "./ui/login";
 
 export default function LoginPage({ onLogin, pendingStudentOnboarding }) {
+  React.useEffect(() => {
+    // Start a sleeping API while the user fills in the form; no polling or writes.
+    if (Date.now() - (window.__shoreWakeStarted || 0) > 60_000) {
+      window.__shoreWakeStarted = Date.now();
+      void fetch('/api/health', { cache: 'no-store' }).catch(() => {});
+    }
+  }, []);
+
   const handleLogin = async (data, isRegister, isForgot = false) => {
 
     const endpoint = isForgot 

@@ -88,6 +88,8 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
   const [availableScholarships, setAvailableScholarships] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [accountLoadError, setAccountLoadError] = useState('');
+  const userSaveInFlight = useRef(false);
+  const [savingUserData, setSavingUserData] = useState(false);
   const [borderInventory, setBorderInventory] = useState([]);
 
   // Profile crop state
@@ -171,12 +173,12 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
     const timeoutId = setTimeout(() => controller.abort(), 6000);
 
     try {
-      const res = await fetch('/api/users', { signal: controller.signal });
+      const res = await fetch('/api/users/me', { signal: controller.signal });
       clearTimeout(timeoutId);
 
       if (!res.ok) throw new Error('Account details could not be loaded.');
       const data = await res.json();
-      const currentUser = (data.users || []).find(u => u.email === userEmail);
+      const currentUser = data.user;
 
       if (currentUser) {
         setCurrentUserData(currentUser);
@@ -206,6 +208,10 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
   };
 
   const saveUserData = async (updates) => {
+    if (userSaveInFlight.current) return { success: false, error: 'Wait for the current save, then retry.' };
+    userSaveInFlight.current = true;
+    setSavingUserData(true);
+
     try {
       const res = await fetch(`/api/users/${userEmail}`, {
         method: 'PUT',
@@ -218,6 +224,8 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
       if (res.ok) {
         setCurrentUserData((current) => ({ ...current, ...data.user }));
 
+        if (updates.appliedScholarships) setAppliedScholarships(normalizeTrackedScholarships(data.user?.appliedScholarships || updates.appliedScholarships, availableScholarships));
+
         if (data.user?.profilePicture !== undefined) setProfilePicture(data.user.profilePicture || null);
 
         if (onUpdateUser) onUpdateUser(data.user);
@@ -228,6 +236,9 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
       return { success: false, error: data.error || 'Failed to save' };
     } catch (error) {
       return { success: false, error: error.message };
+    } finally {
+      userSaveInFlight.current = false;
+      setSavingUserData(false);
     }
   };
 
@@ -343,30 +354,24 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
     };
 
     const updated = [newTracked, ...appliedScholarships];
-    setAppliedScholarships(updated);
-
-    if (onResetInput) onResetInput();
-
     const result = await saveUserData({ appliedScholarships: updated });
 
     if (result.success) {
+      if (onResetInput) onResetInput();
       toast.success(`Tracked "${newTracked.title}" with checklist!`);
     } else {
       toast.error('Failed to update tracker');
-      setAppliedScholarships(appliedScholarships);
     }
   };
 
   const handleRemoveScholarship = async (id) => {
     const updated = appliedScholarships.filter(s => s.id !== id);
-    setAppliedScholarships(updated);
     const result = await saveUserData({ appliedScholarships: updated });
 
     if (result.success) {
       toast.success('Removed from your tracker');
     } else {
       toast.error('Failed to update tracker');
-      setAppliedScholarships(appliedScholarships);
     }
   };
 
@@ -399,8 +404,9 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
       return item;
     });
 
-    setAppliedScholarships(updated);
-    await saveUserData({ appliedScholarships: updated });
+    const result = await saveUserData({ appliedScholarships: updated });
+
+    if (!result.success) toast.error('Could not save the checklist. Please retry.');
   };
 
   const handleAddInlineRequirement = async (scholarshipId, reqName) => {
@@ -422,7 +428,6 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
       return s;
     });
 
-    setAppliedScholarships(updated);
     const result = await saveUserData({ appliedScholarships: updated });
 
     if (result.success) {
@@ -445,9 +450,10 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
       return s;
     });
 
-    setAppliedScholarships(updated);
-    await saveUserData({ appliedScholarships: updated });
-    toast.success("Document removed from checklist");
+    const result = await saveUserData({ appliedScholarships: updated });
+
+    if (result.success) toast.success('Document removed from checklist');
+    else toast.error('Could not remove the document. Please retry.');
   };
 
   const handleSaveTrackedItemEdits = async (editingTrackedItem, onFinish) => {
@@ -472,16 +478,13 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
       return s;
     });
 
-    setAppliedScholarships(updated);
-
-    if (onFinish) onFinish();
     const result = await saveUserData({ appliedScholarships: updated });
 
     if (result.success) {
+      if (onFinish) onFinish();
       toast.success(`Updated "${editingTrackedItem.title}"!`);
     } else {
       toast.error("Failed to save tracker edits");
-      setAppliedScholarships(appliedScholarships);
     }
   };
 
@@ -801,7 +804,8 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
               </div>
             </div>
 
-            <div className="p-4 sm:p-6">
+            <fieldset disabled={savingUserData} aria-busy={savingUserData} className="min-w-0 p-4 sm:p-6">
+              <span className="sr-only" role="status">{savingUserData ? 'Saving changes…' : ''}</span>
               {activeMainTab === 'tracker' ? (
                 <ScholarshipTracker
                   appliedScholarships={appliedScholarships}
@@ -833,7 +837,7 @@ export default function SettingsView({ userEmail, userName, userRole, onUpdateUs
                   setPreviewModalDoc={setPreviewModalDoc}
                 />
               )}
-            </div>
+            </fieldset>
           </div>
         )}
 

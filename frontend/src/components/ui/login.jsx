@@ -3,7 +3,8 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 // The bundled v3 API covers this schema without loading v4 JSON-schema machinery.
 import * as z from "zod/v3";
-import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
+import * as motion from "framer-motion/m";
+import { AnimatePresence, useReducedMotion } from "framer-motion";
 import { Button } from "./button";
 import {
   Form,

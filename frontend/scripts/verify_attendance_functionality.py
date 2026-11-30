@@ -62,6 +62,10 @@ def happy_path(browser):
                 saved = {**payload, "id": f"new-{len(logs)}"}
                 logs.append(saved)
                 route.fulfill(json={"success": True, "log": saved})
+        elif path == 'attendance/delete-batch':
+            payload = json.loads(request.post_data or '{}')
+            logs = [log for log in logs if log['id'] not in payload['ids']]
+            route.fulfill(json={'success': True})
         elif path.startswith("attendance/") and request.method == "DELETE":
             log_id = path.rsplit("/", 1)[-1]
             logs = [log for log in logs if log["id"] != log_id]
@@ -89,14 +93,10 @@ def happy_path(browser):
     page.get_by_text("Camera access denied. Please allow permissions.").wait_for()
     assert page.evaluate("window.__cameraCalls") == 2
 
-    page.get_by_label("Camera unavailable? Record manually").fill("bea@example.com")
-    with page.expect_response(lambda response: response.url.endswith("/api/attendance") and response.request.method == "POST") as response_info:
-        page.get_by_role("button", name="Record Time In").click()
-    assert response_info.value.ok, (response_info.value.status, response_info.value.text(), requests)
-    assert json.loads(response_info.value.request.post_data or "{}")["email"] == "bea@example.com"
-    assert any(log["email"] == "bea@example.com" for log in logs), requests
+    assert page.get_by_label("Camera unavailable? Record manually").count() == 0
+    page.get_by_text("You can also mark attendance in Checklist.").wait_for()
     page.get_by_role("tab", name="Session Sheet").click()
-    page.get_by_role("table").get_by_text("Bea Student", exact=True).wait_for()
+    page.get_by_role("table").get_by_text("Alan Student", exact=True).wait_for()
 
     page.get_by_label("Filter by role").select_option("Volunteer")
     assert page.get_by_role("table").get_by_text("Vera Volunteer", exact=True).is_visible()
@@ -106,13 +106,14 @@ def happy_path(browser):
     with page.expect_download() as download_info:
         page.get_by_role("button", name="Export CSV").click()
     download = download_info.value
-    assert download.suggested_filename == "Onboarding_Attendance.csv"
+    assert download.suggested_filename == "Onboarding_2026-10-05_Attendance.csv"
     download.save_as(DOWNLOADS / download.suggested_filename)
 
     page.get_by_role("tab", name="General Report").click()
     page.get_by_text("General Attendance Report", exact=True).wait_for()
     page.get_by_role("tab", name="Statistics").click()
     page.get_by_text("Event Breakdown", exact=True).wait_for()
+    page.locator('.recharts-wrapper').first.wait_for(state='visible')
 
     page.get_by_role("tab", name="Session Sheet").click()
     delete_button = page.get_by_role("button", name="Delete attendance records for Alan Student")
@@ -126,7 +127,7 @@ def happy_path(browser):
     page.screenshot(path=DOWNLOADS / "session-sheet-1024.png", full_page=False)
     page.once("dialog", lambda dialog: dialog.accept())
     delete_button.click()
-    page.get_by_text("Alan Student", exact=True).wait_for(state="detached")
+    page.get_by_role("table").get_by_text("Alan Student", exact=True).wait_for(state="detached")
     assert not any(log["email"] == "alan@example.com" for log in logs)
 
     context.close()

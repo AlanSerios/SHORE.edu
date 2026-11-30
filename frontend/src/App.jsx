@@ -1,5 +1,6 @@
 import React, { useState, useRef, useMemo, useEffect, useCallback } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import * as motion from 'framer-motion/m';
+import { AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
 import { downloadBlob } from './utils';
 import { loadStoredUser, saveUser, clearUser } from './utils/userStorage';
@@ -67,7 +68,7 @@ export const preloadView = (view) => {
     case 'manageteam': import('./components/ManageTeamView'); break;
     case 'manageclass': import('./components/ManageClassView'); break;
     case 'accounts': import('./components/AccountsView'); break;
-    case 'attendance': import('./components/AttendanceAdminView'); import('./components/AttendanceStudentView'); break;
+    case 'attendance': break; // The active role's view loads on navigation.
     case 'recitations': import('./components/RecitationsAdminView'); break;
     case 'reports': import('./components/ReportsView'); break;
     case 'dashboard': import('./components/dashboard/DashboardView'); break;
@@ -421,7 +422,7 @@ export default function App() {
     const [trackerResult, attendanceResult, usersResult] = await Promise.allSettled([
       fetchJson(`/api/tracker_data?t=${timestamp}`),
       fetchJson(`/api/attendance?t=${timestamp}`),
-      fetchJson(`/api/users?t=${timestamp}`),
+      fetchJson(`/api/users?view=summary&t=${timestamp}`),
     ]);
 
     if (sessionVersion !== authSessionVersionRef.current) return;
@@ -453,8 +454,8 @@ export default function App() {
   }, [isAuthenticated, applyTrackerData]);
 
   useEffect(() => {
-    loadCoreData();
-  }, [loadCoreData]);
+    if (currentView === 'dashboard' || currentView === 'reports' || trackerImportOpen) loadCoreData();
+  }, [currentView, trackerImportOpen, loadCoreData]);
 
   // Sync equipped border from globalUsers
   useEffect(() => {
@@ -580,7 +581,7 @@ export default function App() {
   };
 
   const commitTrackerImport = async ({ mode, confirmReplace }) => {
-    if (!trackerImportDraft?.rows?.length || trackerImportDraft.errors?.length) return;
+    if (trackerLoadState !== 'success' || !trackerImportDraft?.rows?.length || trackerImportDraft.errors?.length) return;
     const sessionVersion = authSessionVersionRef.current;
     setTrackerImportBusy(true);
 
@@ -814,6 +815,8 @@ export default function App() {
             open={trackerImportOpen}
             draft={trackerImportDraft}
             currentNames={Object.keys(parsedData.pre || {})}
+            currentLoadState={trackerLoadState}
+            onRetryCurrent={loadCoreData}
             busy={trackerImportBusy}
             history={trackerHistory}
             historyLoading={trackerHistoryLoading}

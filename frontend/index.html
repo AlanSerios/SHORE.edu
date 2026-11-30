@@ -17,6 +17,10 @@
     <link rel="preload" href="/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
 
     <script>
+      // Begin waking the API before the application bundle finishes loading.
+      // One request per visit, with no background keep-alive timer.
+      window.__shoreWakeStarted = Date.now();
+      fetch('/api/health', { cache: 'no-store' }).catch(function() {});
       window.addEventListener('error', function(e) {
         console.error('Global Error:', e.message, e.filename + ':' + e.lineno);
       });

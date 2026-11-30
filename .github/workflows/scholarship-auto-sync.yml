@@ -1,9 +1,7 @@
-name: Daily scholarship and admissions sync
+name: Manual scholarship and admissions sync
 
 on:
-  schedule:
-    # 1:33 AM Philippines time, outside the top of the hour.
-    - cron: '33 17 * * *'
+  workflow_dispatch:
 
 permissions:
   id-token: write

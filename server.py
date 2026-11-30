@@ -1,5 +1,7 @@
 import os
 import io
+import base64
+import copy
 import re
 import json
 import time
@@ -13,20 +15,31 @@ import urllib.parse
 import urllib.request
 import secrets
 import threading
-from functools import wraps
+from functools import wraps, lru_cache
 import jwt
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, request, send_file, jsonify, redirect
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
-from pdf_generator import generate_pdf_bytes
 from calendar_events import audience_allows, normalize_event, notification_allows, validate_event_payload
+from attendance_sessions import close_due_sessions, occurrence, scheduled_end, validate_schedule, schedule_key, parse_timestamp
+from shop_transactions import ChangeRejected, records as shop_records, inventory_with_defaults, redeem, receipt_id, balance as shop_balance
 
 # Serve from frontend/dist — uses pathlib so this works from any CWD
 import pathlib
 _BASE_DIR = pathlib.Path(__file__).parent  # directory containing this server.py
 app = Flask(__name__, static_folder=str(_BASE_DIR / 'frontend' / 'dist'), static_url_path='')
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB max payload
+_STARTED_AT = time.monotonic()
+
+
+@app.route('/api/health', methods=['GET'])
+def health():
+    # Readiness of the process only; no Firebase reads or account information.
+    response = jsonify(status='ok', commit=os.environ.get('RENDER_GIT_COMMIT', 'local'),
+                       uptimeSeconds=round(time.monotonic() - _STARTED_AT, 1))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 # -------------------------------------------------------------
 # CORS & CSRF DEFENSES
@@ -79,7 +92,7 @@ def add_security_headers(response):
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
     response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
-    response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=(self)'
+    response.headers['Permissions-Policy'] = 'camera=(self), microphone=(), geolocation=(self)'
     
     # HSTS - MitM & SSL Stripping Defense
     is_https = request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https'
@@ -103,6 +116,22 @@ def add_security_headers(response):
 @app.errorhandler(413)
 def request_entity_too_large(error):
     return jsonify({"error": "Payload too large. Maximum allowed size is 16MB."}), 413
+
+
+class DatabaseSaveError(RuntimeError):
+    pass
+
+
+@app.errorhandler(DatabaseSaveError)
+def database_save_failed(error):
+    app.logger.error('Database write was not confirmed', exc_info=error)
+    return jsonify({'error': 'Your changes could not be confirmed. Please retry.',
+                    'code': 'save_not_confirmed', 'retryable': True}), 503
+
+
+@app.errorhandler(ChangeRejected)
+def change_rejected(error):
+    return jsonify({'error': str(error), 'code': error.code}), error.status
 
 @app.errorhandler(429)
 def ratelimit_handler(error):
@@ -178,6 +207,51 @@ def safe_str_compare(val1, val2) -> bool:
         return False
     return hmac.compare_digest(str(val1), str(val2))
 
+def _profile_picture_url(user):
+    picture = user.get('profilePicture') or ''
+    if not isinstance(picture, str) or not picture.startswith('data:image/'):
+        return picture
+    # A content-specific capability URL exposes only this image, never account data.
+    identity = f"{user.get('email', '')}:{picture}"
+    key = hmac.new(JWT_SECRET.encode(), identity.encode(), hashlib.sha256).hexdigest()
+    return f'/api/avatars/{key}'
+
+
+@lru_cache(maxsize=64)
+def _profile_picture_bytes(picture):
+    from PIL import Image, ImageOps
+    header, encoded = picture.split(',', 1)
+    if ';base64' not in header:
+        raise ValueError('Unsupported image encoding')
+    raw = base64.b64decode(encoded, validate=True)
+    with Image.open(io.BytesIO(raw)) as image:
+        if getattr(image, 'is_animated', False):
+            return raw, Image.MIME[image.format]
+        image = ImageOps.exif_transpose(image)
+        image.thumbnail((320, 320))
+        image = image.convert('RGBA' if 'A' in image.getbands() else 'RGB')
+        output = io.BytesIO()
+        image.save(output, format='WEBP', quality=85, method=4)
+        return output.getvalue(), 'image/webp'
+
+
+@app.route('/api/avatars/<key>', methods=['GET'])
+def get_profile_picture(key):
+    if not re.fullmatch(r'[a-f0-9]{64}', key):
+        return '', 404
+    for user in load_json(USERS_FILE):
+        picture = user.get('profilePicture') or ''
+        if isinstance(picture, str) and picture.startswith('data:image/') and hmac.compare_digest(_profile_picture_url(user), f'/api/avatars/{key}'):
+            try:
+                raw, mime = _profile_picture_bytes(picture)
+            except (ValueError, OSError):
+                return '', 404
+            response = send_file(io.BytesIO(raw), mimetype=mime, etag=key, conditional=True, max_age=86400)
+            response.headers['Cache-Control'] = 'private, max-age=86400, immutable'
+            return response
+    return '', 404
+
+
 def sanitize_user_record(user: dict) -> dict:
     """Strips sensitive credentials (password, pin, password_hash, pin_hash) from user objects returned in API responses (OWASP API3:2023)."""
     if not isinstance(user, dict):
@@ -186,6 +260,8 @@ def sanitize_user_record(user: dict) -> dict:
     safe = {k: v for k, v in user.items() if k not in sensitive_keys}
     safe['hasPassword'] = bool(user.get('password_hash') or user.get('password'))
     safe['hasPin'] = bool(user.get('pin_hash') or user.get('pin'))
+    if 'profilePicture' in safe:
+        safe['profilePicture'] = _profile_picture_url(user)
     return safe
 
 def is_safe_url(url_str: str) -> tuple:
@@ -299,7 +375,7 @@ def decode_jwt_token(token_str: str) -> dict:
         return None
 
 def get_current_user():
-    """Extracts user information from the Authorization header or fallback payload."""
+    """Extract user information from a verified Authorization header."""
     auth_header = request.headers.get('Authorization', '')
     if auth_header.startswith('Bearer '):
         token = auth_header.split(' ', 1)[1].strip()
@@ -328,14 +404,6 @@ def require_role(*allowed_roles):
         def decorated(*args, **kwargs):
             user = get_current_user()
             if not user:
-                # Backwards-compatibility fallback: inspect userEmail/email in payload
-                user_email = (request.json.get('userEmail') or request.json.get('email') or '') if request.is_json and request.json else ''
-                if user_email:
-                    all_users = load_json(USERS_FILE)
-                    u = next((x for x in all_users if (x.get('email') or '').strip().lower() == user_email.strip().lower()), None)
-                    if u and u.get('role') in allowed_roles:
-                        request.current_user = {'email': u.get('email'), 'role': u.get('role'), 'name': u.get('name', '')}
-                        return f(*args, **kwargs)
                 return jsonify({"error": "Authentication required. Please provide a valid session token."}), 401
             
             user_role = user.get('role', 'student')
@@ -381,107 +449,138 @@ STUDENT_PREFERENCES_FILE = 'student_preferences'
 
 _CACHE = {}
 _CACHE_LOCK = threading.Lock()
+_COLLECTION_LOCKS = {}
+_CACHE_GENERATIONS = {}
 CACHE_TTL_SECONDS = 10.0  # In-memory TTL cache for ultra-low latency bursts
 _DB_EXECUTOR = ThreadPoolExecutor(max_workers=4)
 _SCHOLARSHIP_SYNC_QUEUE_LOCK = threading.Lock()
 _SCHOLARSHIP_SYNC_QUEUED = False
 
-def _async_save_firebase(collection_name, data):
-    try:
-        ref = db.reference(collection_name)
-        ref.set(data)
-    except Exception as e:
-        print(f"Firebase Async Save Error ({collection_name}):", e)
-
-def load_json(collection_name, bypass_cache=False, require_fresh=False):
-    if require_fresh:
-        bypass_cache = True
-    now = time.time()
-    if not bypass_cache:
-        with _CACHE_LOCK:
-            if collection_name in _CACHE:
-                cached_data, timestamp = _CACHE[collection_name]
-                if now - timestamp < CACHE_TTL_SECONDS:
-                    return list(cached_data) if isinstance(cached_data, list) else (dict(cached_data) if isinstance(cached_data, dict) else cached_data)
-
+def _invalidate_collections(*names):
     with _CACHE_LOCK:
-        if not bypass_cache and collection_name in _CACHE:
-            cached_data, timestamp = _CACHE[collection_name]
-            if now - timestamp < CACHE_TTL_SECONDS:
-                return list(cached_data) if isinstance(cached_data, list) else (dict(cached_data) if isinstance(cached_data, dict) else cached_data)
+        for name in names:
+            _CACHE.pop(name, None)
+            _CACHE_GENERATIONS[name] = _CACHE_GENERATIONS.get(name, 0) + 1
 
+def _load_collection(collection_name, as_dict=False, bypass_cache=False, strict=False):
+    with _CACHE_LOCK:
+        cached = _CACHE.get(collection_name)
+        collection_lock = _COLLECTION_LOCKS.setdefault(collection_name, threading.Lock())
+    if not bypass_cache and cached and time.time() - cached[1] < CACHE_TTL_SECONDS:
+        return copy.deepcopy(cached[0])
+    # Only reads for this collection wait. Other cache hits/misses remain independent.
+    with collection_lock:
+        with _CACHE_LOCK:
+            cached = _CACHE.get(collection_name)
+            generation = _CACHE_GENERATIONS.get(collection_name, 0)
+        if not bypass_cache and cached and time.time() - cached[1] < CACHE_TTL_SECONDS:
+            return copy.deepcopy(cached[0])
         try:
-            ref = db.reference(collection_name)
-            data = ref.get()
-            result = []
-            if data is None:
-                result = []
+            data = db.reference(collection_name).get()
+            if as_dict:
+                result = data if data is not None else {}
             elif isinstance(data, dict):
-                result = [v for k, v in data.items() if v is not None]
+                result = [value for value in data.values() if value is not None]
             elif isinstance(data, list):
-                result = [v for v in data if v is not None]
+                result = [value for value in data if value is not None]
             else:
-                result = data
-                
-            _CACHE[collection_name] = (result, time.time())
+                result = data if data is not None else []
+            with _CACHE_LOCK:
+                # A concurrent save/invalidation must win over an older network read.
+                if _CACHE.get(collection_name) is cached and _CACHE_GENERATIONS.get(collection_name, 0) == generation:
+                    _CACHE[collection_name] = (copy.deepcopy(result), time.time())
             return result
-        except Exception as e:
-            print(f"Firebase Load Error ({collection_name}):", e)
-            if require_fresh:
+        except Exception as error:
+            print(f"Firebase Load Error ({collection_name}):", error)
+            if strict:
                 raise
-            if collection_name in _CACHE:
-                return _CACHE[collection_name][0]
-            return []
+            with _CACHE_LOCK:
+                fallback = _CACHE.get(collection_name)
+            return copy.deepcopy(fallback[0]) if fallback else ({} if as_dict else [])
+
+
+def load_json(collection_name, bypass_cache=False, require_fresh=False, strict=False):
+    return _load_collection(collection_name, bypass_cache=bypass_cache or require_fresh,
+                            strict=strict or require_fresh)
+
 
 def load_dict(collection_name, bypass_cache=False):
-    now = time.time()
-    if not bypass_cache:
-        with _CACHE_LOCK:
-            if collection_name in _CACHE:
-                cached_data, timestamp = _CACHE[collection_name]
-                if now - timestamp < CACHE_TTL_SECONDS:
-                    return dict(cached_data) if isinstance(cached_data, dict) else cached_data
-
-    with _CACHE_LOCK:
-        if not bypass_cache and collection_name in _CACHE:
-            cached_data, timestamp = _CACHE[collection_name]
-            if now - timestamp < CACHE_TTL_SECONDS:
-                return dict(cached_data) if isinstance(cached_data, dict) else cached_data
-
-        try:
-            ref = db.reference(collection_name)
-            data = ref.get()
-            result = data if data is not None else {}
-            _CACHE[collection_name] = (result, time.time())
-            return result
-        except Exception as e:
-            print(f"Firebase Load Error ({collection_name}):", e)
-            if collection_name in _CACHE:
-                return _CACHE[collection_name][0]
-            return {}
+    return _load_collection(collection_name, as_dict=True, bypass_cache=bypass_cache)
 
 def save_json(collection_name, data):
-    now = time.time()
+    snapshot = copy.deepcopy(data)
+    try:
+        db.reference(collection_name).set(snapshot)
+    except Exception as error:
+        raise DatabaseSaveError('Your changes could not be confirmed. Please retry.') from error
+    # Publish in-memory state only after the acknowledged database write.
     with _CACHE_LOCK:
-        _CACHE[collection_name] = (data, now)
-    _DB_EXECUTOR.submit(_async_save_firebase, collection_name, data)
+        _CACHE_GENERATIONS[collection_name] = _CACHE_GENERATIONS.get(collection_name, 0) + 1
+        _CACHE[collection_name] = (snapshot, time.time())
 
-def _prewarm_cache():
-    collections = [
-        USERS_FILE, EVENTS_FILE, ANNOUNCEMENTS_FILE, TICKETS_FILE,
-        SCHOLARSHIPS_FILE, INVENTORY_FILE, RECITATIONS_FILE,
-        TRACKER_DATA_FILE, STUDENTS_FILE, VOLUNTEERS_FILE
-    ]
-    for col in collections:
-        try:
-            if col == TRACKER_DATA_FILE:
-                load_dict(col)
+
+def _mutate_user(account_email, mutate, create=None):
+    """Update only the intended account against fresh data; retain concurrent fields."""
+    account_email = str(account_email or '').strip().lower()
+    key_used = []
+    def apply(current):
+        current = copy.deepcopy(current) if current is not None else []
+        if not isinstance(current, (dict, list)):
+            raise ChangeRejected('Account records could not be checked. Please retry.', 503)
+        entries = current.items() if isinstance(current, dict) else enumerate(current)
+        key = next((key for key, user in entries if isinstance(user, dict) and (user.get('email') or '').strip().lower() == account_email), None)
+        if key is None:
+            if create is None:
+                raise ChangeRejected('Account not found. Please refresh and try again.', 404)
+            key = hashlib.sha256(account_email.encode()).hexdigest() if isinstance(current, dict) else len(current)
+            if isinstance(current, list):
+                current.append(copy.deepcopy(create))
             else:
-                load_json(col)
-        except Exception as e:
-            pass
+                current[key] = copy.deepcopy(create)
+        elif create is None:
+            user = mutate(current[key], shop_records(current))
+            if user is None:
+                if isinstance(current, list):
+                    current.pop(key)
+                else:
+                    del current[key]
+                key_used[:] = []
+                return current
+            current[key] = user
+        key_used[:] = [key]
+        return current
+    try:
+        committed = db.reference(USERS_FILE).transaction(apply)
+    except ChangeRejected:
+        raise
+    except Exception as error:
+        raise DatabaseSaveError('Your changes could not be confirmed. Please retry.') from error
+    _invalidate_collections(USERS_FILE)
+    return committed[key_used[0]] if key_used else None
 
-threading.Thread(target=_prewarm_cache, daemon=True).start()
+
+def _patch_user(account_email, updates, remove=()):
+    def apply(user, _users):
+        user.update(copy.deepcopy(updates))
+        for key in remove:
+            user.pop(key, None)
+        return user
+    return _mutate_user(account_email, apply)
+
+
+def _inventory_revision(inventory):
+    return hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+
+
+def _confirmed_transaction(path, apply, invalidate=None):
+    try:
+        committed = db.reference(path).transaction(apply)
+    except ChangeRejected:
+        raise
+    except Exception as error:
+        raise DatabaseSaveError('Your changes could not be confirmed. Please retry.') from error
+    _invalidate_collections(*(invalidate or (path,)))
+    return committed
 
 def load_events():
     return load_json(EVENTS_FILE)
@@ -509,19 +608,59 @@ def _roster_name_anchor_tokens(name):
     """Return the name parts that must remain when middle names are omitted."""
     tokens = _normalize_roster_name(name)
     suffixes = {'jr', 'sr', 'ii', 'iii', 'iv', 'v'}
-    suffix_tokens = tuple(token for token in tokens if token in suffixes)
 
     if ',' in str(name or ''):
         surname, given_names = str(name).split(',', 1)
-        surname_tokens = _normalize_roster_name(surname)
-        given_tokens = _normalize_roster_name(given_names)
+        surname_tokens = tuple(t for t in _normalize_roster_name(surname) if t not in suffixes)
+        given_tokens = tuple(t for t in _normalize_roster_name(given_names) if t not in suffixes and len(t) > 1)
         first_given = given_tokens[:1]
-        anchors = surname_tokens + first_given + suffix_tokens
+        anchors = surname_tokens + first_given
     else:
-        non_suffix_tokens = tuple(token for token in tokens if token not in suffixes)
-        anchors = non_suffix_tokens[:1] + non_suffix_tokens[-1:] + suffix_tokens
+        non_suffix_tokens = tuple(token for token in tokens if token not in suffixes and len(token) > 1)
+        anchors = non_suffix_tokens[:1] + non_suffix_tokens[-1:]
 
     return anchors
+
+
+def _student_name_variants(name):
+    variants = [name]
+    aliases = load_dict('student_name_aliases')
+    for entry in aliases.values() if isinstance(aliases, dict) else []:
+        if isinstance(entry, dict) and entry.get('name') == name:
+            variants.extend(a for a in entry.get('aliases', []) if isinstance(a, str))
+    return variants
+
+
+def _canonical_student_name(name):
+    aliases = load_dict('student_name_aliases')
+    for entry in aliases.values() if isinstance(aliases, dict) else []:
+        if isinstance(entry, dict) and name in entry.get('aliases', []):
+            return entry.get('name') or name
+    return name
+
+
+def _name_match_rank(name, candidate):
+    supplied = _normalize_roster_name(name)
+    expected = _normalize_roster_name(candidate)
+    if len(supplied) < 2 or len(expected) < 2:
+        return 0
+    if sorted(supplied) == sorted(expected):
+        return 3
+    # Initials may abbreviate a supplied name part. Never accept a typo as a match.
+    remaining = list(expected)
+    for token in sorted(supplied, key=len, reverse=True):
+        match = next((t for t in remaining if t == token), None)
+        if match is None and len(token) == 1:
+            match = next((t for t in remaining if t.startswith(token)), None)
+        if match is None and len(token) > 1:
+            match = next((t for t in remaining if len(t) == 1 and token.startswith(t)), None)
+        if match is None:
+            return 0
+        remaining.remove(match)
+    anchors = _roster_name_anchor_tokens(candidate)
+    if not _roster_tokens_are_subset(anchors, supplied):
+        return 0
+    return 1
 
 
 def find_roster_matches(name):
@@ -530,35 +669,36 @@ def find_roster_matches(name):
     if len(input_tokens) < 2:
         return []
 
-    input_unordered = tuple(sorted(input_tokens))
     matches = []
     for role, collection in (("student", STUDENTS_FILE), ("volunteer", VOLUNTEERS_FILE)):
         roster = load_json(collection)
         if not isinstance(roster, list):
             continue
 
-        exact, reordered, partial = [], [], []
+        exact, partial, seen = [], [], set()
         for roster_name in roster:
             if not isinstance(roster_name, str):
                 continue
             roster_name = roster_name.strip()
+            if role == 'student':
+                roster_name = _canonical_student_name(roster_name)
+            if roster_name in seen:
+                continue
+            seen.add(roster_name)
             roster_tokens = _normalize_roster_name(roster_name)
             if len(roster_tokens) < 2:
                 continue
 
-            if roster_tokens == input_tokens:
+            rank = max(_name_match_rank(name, variant) for variant in (
+                _student_name_variants(roster_name) if role == 'student' else [roster_name]
+            ))
+            if rank == 3:
                 exact.append((role, roster_name, roster_tokens))
-            elif len(roster_tokens) == len(input_tokens) and tuple(sorted(roster_tokens)) == input_unordered:
-                reordered.append((role, roster_name, roster_tokens))
-            elif (
-                len(roster_tokens) > len(input_tokens)
-                and _roster_tokens_are_subset(input_tokens, roster_tokens)
-                and _roster_tokens_are_subset(_roster_name_anchor_tokens(roster_name), input_tokens)
-            ):
+            elif rank:
                 partial.append((role, roster_name, roster_tokens))
 
         # Prefer an exact order, then a complete reordered name, then a unique partial name.
-        chosen = exact or reordered or partial
+        chosen = exact or partial
         for match_role, roster_name, roster_tokens in chosen:
             matches.append((match_role, roster_name))
 
@@ -694,7 +834,7 @@ def _student_preference_key(email):
 @app.route('/api/users/validate-roster-name', methods=['POST'])
 def validate_roster_name():
     client_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '127.0.0.1').split(',')[0].strip()
-    allowed, retry_after = _RATE_LIMITER.is_allowed(f"roster_check_{client_ip}", max_requests=20, window_seconds=60)
+    allowed, retry_after = _RATE_LIMITER.is_allowed(f"roster_check_{client_ip}", max_requests=120, window_seconds=60)
     if not allowed:
         return jsonify({"error": f"Too many name checks. Please try again in {retry_after} seconds.", "retry_after": retry_after}), 429
 
@@ -717,7 +857,7 @@ def validate_roster_name():
 @app.route('/api/users/register', methods=['POST'])
 def register():
     client_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '127.0.0.1').split(',')[0].strip()
-    allowed, retry_after = _RATE_LIMITER.is_allowed(f"register_{client_ip}", max_requests=15, window_seconds=60)
+    allowed, retry_after = _RATE_LIMITER.is_allowed(f"register_{client_ip}", max_requests=60, window_seconds=60)
     if not allowed:
         return jsonify({"error": f"Too many registration requests from this network. Please try again in {retry_after} seconds.", "retry_after": retry_after}), 429
 
@@ -777,8 +917,29 @@ def register():
         "password_hash": password_hash,
         "pin_hash": pin_hash
     }
-    users.append(user_record)
-    save_json(USERS_FILE, users)
+    # Commit against the latest database value, so simultaneous registrations
+    # cannot replace each other's accounts with an older cached list.
+    def add_account(current):
+        if isinstance(current, str):
+            current = json.loads(current)
+        if current is None:
+            current = []
+        records = list(current.values()) if isinstance(current, dict) else current
+        if not isinstance(records, list):
+            raise ValueError('Invalid account store')
+        if any(isinstance(u, dict) and (u.get('email') or '').strip().lower() == email for u in records):
+            raise FileExistsError('Account already exists')
+        if isinstance(current, dict):
+            return {**current, secrets.token_hex(16): user_record}
+        return [*records, user_record]
+
+    try:
+        db.reference(USERS_FILE).transaction(add_account)
+    except FileExistsError:
+        return jsonify({"error": "An account with this username already exists.", "code": "account_exists"}), 400
+    except Exception:
+        return jsonify({"error": "Your account could not be saved. Please try again.", "code": "registration_unavailable"}), 503
+    _invalidate_collections(USERS_FILE)
 
     safe_user = sanitize_user_record(user_record)
     token = create_jwt_token(user_record)
@@ -872,7 +1033,14 @@ def login():
             if matched_user.get('pin') and not matched_user.get('pin_hash'):
                 matched_user['pin_hash'] = generate_password_hash(str(matched_user['pin']))
                 matched_user.pop('pin', None)
-            save_json(USERS_FILE, users)
+            def upgrade(current, _accounts):
+                if current.get('password_hash') != stored_hash or current.get('password') != stored_plain:
+                    raise ChangeRejected('Account credentials changed. Please sign in again.', 409)
+                current.update({key: matched_user[key] for key in ('password_hash', 'pin_hash') if key in matched_user})
+                current.pop('password', None)
+                current.pop('pin', None)
+                return current
+            matched_user = _mutate_user(matched_user['email'], upgrade)
 
         safe_user = sanitize_user_record(matched_user)
         token = create_jwt_token(matched_user)
@@ -917,7 +1085,7 @@ def google_login():
             matched_user['avatar'] = avatar
             updated = True
         if updated:
-            save_json(USERS_FILE, users)
+            matched_user = _patch_user(email, {key: matched_user[key] for key in ('google_id', 'avatar') if key in matched_user})
         safe_user = sanitize_user_record(matched_user)
         token = create_jwt_token(matched_user)
         _queue_scholarship_sync('google_login')
@@ -948,8 +1116,7 @@ def google_login():
     if avatar:
         new_user['avatar'] = avatar
 
-    users.append(new_user)
-    save_json(USERS_FILE, users)
+    new_user = _mutate_user(email, None, create=new_user)
 
     safe_user = sanitize_user_record(new_user)
     token = create_jwt_token(new_user)
@@ -1054,8 +1221,7 @@ def google_oauth_callback():
                 "created_at": time.time(),
                 "avatar": avatar
             }
-            users.append(new_user)
-            save_json(USERS_FILE, users)
+            new_user = _mutate_user(email, None, create=new_user)
             token = create_jwt_token(new_user)
 
         _queue_scholarship_sync('google_oauth_login')
@@ -1266,6 +1432,9 @@ def export_student_onboarding():
 def get_all_users():
     users = load_json(USERS_FILE)
     safe_users = [sanitize_user_record(u) for u in users]
+    if request.args.get('view') == 'summary':
+        fields = ('name', 'email', 'role', 'equippedBorder')
+        safe_users = [{key: user[key] for key in fields if key in user} for user in safe_users]
     response = jsonify({"users": safe_users})
     response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
     return response, 200
@@ -1312,7 +1481,15 @@ def change_password():
             users[i]['password_hash'] = generate_password_hash(new_password)
             users[i]['password_changed_at'] = int(time.time())
             users[i].pop('password', None)
-            save_json(USERS_FILE, users)
+            def change(current, _accounts):
+                valid = check_password_hash(current['password_hash'], current_password) if current.get('password_hash') else safe_str_compare(current.get('password'), current_password)
+                if not valid:
+                    raise ChangeRejected('Current password changed. Please try again.', 409)
+                current['password_hash'] = users[i]['password_hash']
+                current['password_changed_at'] = users[i]['password_changed_at']
+                current.pop('password', None)
+                return current
+            _mutate_user(email, change)
             return jsonify({"success": True, "message": "Password changed successfully. All previous sessions have been invalidated."}), 200
             
     return jsonify({"error": "User account not found."}), 404
@@ -1397,8 +1574,7 @@ def reset_password():
         app.logger.exception("Password reset could not reach or update Firebase")
         return jsonify({"error": "Could not save your new password. Please try again.", "code": "reset_save_failed"}), 503
 
-    with _CACHE_LOCK:
-        _CACHE.pop(USERS_FILE, None)
+    _invalidate_collections(USERS_FILE)
     clear_failed_login(email)
     return jsonify({"success": True, "message": "Password reset successful."}), 200
 
@@ -1425,6 +1601,15 @@ def update_user(email):
 
     if target_idx != -1:
         updated_data = dict(request.json or {})
+        credential_updates = {}
+        credential_removals = set()
+        if any(key in updated_data for key in ('password_hash', 'pin_hash', 'password_changed_at')):
+            return jsonify({'error': 'Use the password and PIN fields to update credentials.'}), 400
+        if not is_admin and any(key in updated_data for key in ('ownedBorders', 'google_id')):
+            return jsonify({'error': 'These account fields are managed by SHORE.'}), 403
+        if updated_data.get('profilePicture') == _profile_picture_url(users[target_idx]):
+            # Directory/profile edits round-trip the image URL; retain its stored original.
+            updated_data.pop('profilePicture', None)
 
         # Privilege Escalation Defense: non-admins CANNOT change roles!
         if not is_admin and 'role' in updated_data and updated_data['role'] != users[target_idx].get('role'):
@@ -1451,9 +1636,9 @@ def update_user(email):
                     return jsonify({
                         "error": "Password must be at least 8 characters long and contain uppercase, lowercase, numbers, and at least one special character."
                     }), 400
-                users[target_idx]['password_hash'] = generate_password_hash(new_pwd)
-                users[target_idx]['password_changed_at'] = int(time.time())
-                users[target_idx].pop('password', None)
+                credential_updates['password_hash'] = generate_password_hash(new_pwd)
+                credential_updates['password_changed_at'] = int(time.time())
+                credential_removals.add('password')
 
         # If PIN update is requested, validate and hash it securely
         if 'pin' in updated_data:
@@ -1461,16 +1646,38 @@ def update_user(email):
             if new_pin:
                 if len(new_pin) != 4 or not new_pin.isdigit():
                     return jsonify({"error": "PIN must be exactly 4 digits."}), 400
-                users[target_idx]['pin_hash'] = generate_password_hash(new_pin)
-                users[target_idx].pop('pin', None)
+                credential_updates['pin_hash'] = generate_password_hash(new_pin)
+                credential_removals.add('pin')
 
         # Sanitize strings to neutralize stored control characters
         if 'name' in updated_data:
             updated_data['name'] = sanitize_text(str(updated_data['name']))
 
-        users[target_idx].update(updated_data)
-        save_json(USERS_FILE, users)
-        safe_user = sanitize_user_record(users[target_idx])
+        def apply(current, accounts):
+            actor = next((user for user in accounts if (user.get('email') or '').strip().lower() == caller_email), None)
+            if not actor or (actor.get('role') != 'admin' and caller_email != normalized_email):
+                raise ChangeRejected('You cannot update this account.', 403)
+            if actor.get('role') != 'admin' and updated_data.get('role', current.get('role')) != current.get('role'):
+                raise ChangeRejected('Only administrators can change account roles.', 403)
+            if current.get('role') == 'admin' and updated_data.get('role', 'admin') != 'admin' and sum(user.get('role') == 'admin' for user in accounts) <= 1:
+                raise ChangeRejected('The last administrator role cannot be removed.', 409)
+            if actor.get('role') != 'admin' and new_email and new_email != normalized_email:
+                raise ChangeRejected('Changing account email requires administrator assistance.', 403)
+            if new_email and new_email != normalized_email and any((user.get('email') or '').strip().lower() == new_email for user in accounts):
+                raise ChangeRejected('Email already in use by another account.', 409)
+            updates = dict(updated_data)
+            picture = updates.get('profilePicture')
+            if isinstance(picture, str) and picture.startswith('/api/avatars/'):
+                if picture != _profile_picture_url(current):
+                    raise ChangeRejected('The profile photo changed. Refresh before editing.', 409)
+                updates.pop('profilePicture')
+            current.update(updates)
+            current.update(credential_updates)
+            for key in credential_removals:
+                current.pop(key, None)
+            return current
+        saved = _mutate_user(normalized_email, apply)
+        safe_user = sanitize_user_record(saved)
         return jsonify({"success": True, "user": safe_user})
 
     return jsonify({"error": "Account not found. New accounts must use SHORE registration."}), 404
@@ -1494,8 +1701,14 @@ def delete_user(email):
     if target.get('role') == 'admin' and sum(1 for user in users if user.get('role') == 'admin') <= 1:
         return jsonify({"error": "You can't delete the last administrator account."}), 409
 
-    new_users = [u for u in users if (u.get('email') or '').strip().lower() != normalized_email]
-    save_json(USERS_FILE, new_users)
+    def remove(current, accounts):
+        actor = next((user for user in accounts if (user.get('email') or '').strip().lower() == current_email), None)
+        if not actor or actor.get('role') != 'admin':
+            raise ChangeRejected('Administrator access is required.', 403)
+        if current.get('role') == 'admin' and sum(user.get('role') == 'admin' for user in accounts) <= 1:
+            raise ChangeRejected("You can't delete the last administrator account.", 409)
+        return None
+    _mutate_user(normalized_email, remove)
     return jsonify({"success": True})
 
 @app.route('/api/allowed_students', methods=['GET'])
@@ -1530,6 +1743,37 @@ def update_allowed_volunteers():
 def _normalize_tracker_name(value):
     plain = unicodedata.normalize('NFKD', str(value or '')).encode('ascii', 'ignore').decode('ascii').casefold()
     return re.sub(r'[^a-z0-9]', '', plain)
+
+
+def _own_tracker_record(records, user):
+    """Resolve one student's result; email conflicts and ambiguous names fail closed."""
+    email = (user.get('email') or '').strip().lower()
+    items = [(k, v) for k, v in records.items() if isinstance(v, dict)]
+    by_email = [(k, v) for k, v in items if email and (v.get('email') or '').strip().lower() == email]
+    if by_email:
+        return by_email[0] if len(by_email) == 1 else None
+    roster = load_json(STUDENTS_FILE)
+    if not isinstance(roster, list):
+        return None
+    canonical, error, _ = _resolve_roster_name(user.get('name'), 'student')
+    if error:
+        return None
+    ranked = []
+    for key, record in items:
+        if (record.get('email') or '').strip():
+            continue
+        record_name = record.get('name') or key
+        # Resolve against the full roster to prevent two students sharing a partial name.
+        owner, error, _ = _resolve_roster_name(record_name, 'student')
+        if error or owner != canonical:
+            continue
+        rank = max(_name_match_rank(record_name, variant) for variant in _student_name_variants(canonical))
+        ranked.append((rank, key, record))
+    if not ranked:
+        return None
+    best = max(r[0] for r in ranked)
+    winners = [(key, record) for rank, key, record in ranked if rank == best]
+    return winners[0] if len(winners) == 1 else None
 
 
 _PRETEST_V1_ID = 'shore-pretest-160-v1'
@@ -1725,18 +1969,8 @@ def get_tracker_data():
     if role == 'admin':
         response_data.update({"pre": pre, "post": post})
     elif role == 'student':
-        email = (current_user.get('email') or '').strip().lower()
-        name = _normalize_tracker_name(current_user.get('name'))
-        def matches(record):
-            if not isinstance(record, dict):
-                return False
-            record_email = (record.get('email') or '').strip().lower()
-            if record_email:
-                return bool(email) and record_email == email
-            record_name = _normalize_tracker_name(record.get('name'))
-            return bool(name) and record_name == name
-        own_pre = next(((key, value) for key, value in pre.items() if matches(value)), None)
-        own_post = next(((key, value) for key, value in post.items() if matches(value)), None)
+        own_pre = _own_tracker_record(pre, current_user)
+        own_post = _own_tracker_record(post, current_user)
         display_key = current_user.get('name') or (own_pre[1].get('name') if own_pre else '')
         response_data.update({
             "pre": ({display_key: own_pre[1]} if own_pre and display_key else {}),
@@ -3037,10 +3271,205 @@ def update_scholarship(item_id):
             save_scholarships(items)
             return {"success": True, "scholarship": items[i]}
     return {"error": "Scholarship not found"}, 404
+class AttendanceRejected(Exception):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+def _attendance_records(current):
+    if isinstance(current, str):
+        current = json.loads(current)
+    if current is None:
+        return []
+    values = list(current.values()) if isinstance(current, dict) else current
+    if not isinstance(values, list) or any(v is not None and not isinstance(v, dict) for v in values):
+        raise ValueError('Unexpected attendance format')
+    return [dict(v) for v in values if v is not None]
+
+
+def _invalidate_attendance_cache():
+    with _CACHE_LOCK:
+        _CACHE.pop(ATTENDANCE_FILE, None)
+
+
+def _reconcile_attendance(force_fresh=False):
+    schedules = load_json('attendance_schedules', require_fresh=force_fresh, strict=True)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ref = db.reference(ATTENDANCE_FILE)
+    logs = _attendance_records(ref.get())
+    if len(close_due_sessions(logs, schedules, now)) == len(logs):
+        return logs
+    updated = ref.transaction(lambda current: close_due_sessions(_attendance_records(current), schedules, now))
+    _invalidate_attendance_cache()
+    return _attendance_records(updated)
+
+
+def _attendance_timeout_worker():
+    while True:
+        try:
+            _reconcile_attendance(force_fresh=True)
+        except Exception:
+            app.logger.warning('Automatic attendance time-out postponed; will retry in 60 seconds')
+        time.sleep(60)
+
+
+@app.route('/api/attendance/schedules', methods=['GET', 'PUT'])
+@token_required()
+def attendance_schedules():
+    if request.current_user.get('role') not in ('admin', 'volunteer'):
+        return {'error': 'Only staff can manage attendance schedules.'}, 403
+    try:
+        if request.method == 'GET':
+            return {'schedules': load_json('attendance_schedules', require_fresh=True),
+                    'defaults': {'Morning': '12:00', 'Afternoon': '16:00', 'timezone': 'Asia/Manila', 'effectiveFrom': '2026-11-29'}}
+        if request.current_user.get('role') != 'admin':
+            return {'error': 'Only administrators can change attendance schedules.'}, 403
+        schedule = validate_schedule(request.get_json(silent=True))
+        schedule['updatedBy'] = request.current_user.get('email', '')
+        db.reference('attendance_schedules').child(schedule_key(schedule)).set(schedule)
+        with _CACHE_LOCK:
+            _CACHE.pop('attendance_schedules', None)
+        return {'success': True, 'schedule': schedule}
+    except ValueError as exc:
+        return {'error': str(exc)}, 400
+    except Exception:
+        return {'error': 'Attendance schedule could not be loaded or saved. Please retry.'}, 503
+
+
+@app.route('/api/attendance/delete-batch', methods=['POST'])
+@token_required()
+def delete_attendance_batch():
+    if request.current_user.get('role') != 'admin':
+        return {'error': 'Only administrators can delete session-sheet attendance.'}, 403
+    data = request.get_json(silent=True)
+    ids = data.get('ids') if isinstance(data, dict) else None
+    event = str(data.get('event') or '').strip() if isinstance(data, dict) else ''
+    day = str(data.get('date') or '') if isinstance(data, dict) else ''
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 200 or any(not isinstance(value, str) for value in ids) or not event or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+        return {'error': 'Provide record IDs, event, and the displayed attendance date.'}, 400
+    wanted = set(ids)
+    def matches(log):
+        identity = occurrence(log)
+        return log.get('id') in wanted and identity and identity[1] == event and identity[3] == day
+    try:
+        ref = db.reference(ATTENDANCE_FILE)
+        snapshot = [log for log in _attendance_records(ref.get()) if matches(log)]
+        import uuid
+        # Preserve a recovery copy before the transaction; failure leaves attendance intact.
+        if snapshot:
+            db.reference('attendance_deletion_history').child(uuid.uuid4().hex).set({
+                'records': snapshot, 'event': event, 'date': day,
+                'deletedBy': request.current_user.get('email', ''),
+                'requestedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()})
+        def remove(current):
+            logs = _attendance_records(current)
+            # Delete only the archived records from this date; never a newly added scan.
+            archived_ids = {log.get('id') for log in snapshot}
+            return [log for log in logs if not (log.get('id') in archived_ids and matches(log))]
+        ref.transaction(remove)
+        _invalidate_attendance_cache()
+        return {'success': True}
+    except Exception:
+        app.logger.exception('Session attendance deletion failed')
+        return {'error': 'Attendance could not be deleted. Please retry.'}, 503
+
+
+@app.route('/api/attendance/<log_id>', methods=['PATCH'])
+@token_required()
+def correct_attendance(log_id):
+    if request.current_user.get('role') != 'admin':
+        return {'error': 'Only administrators can correct attendance times.'}, 403
+    payload = request.get_json(silent=True)
+    stamp = parse_timestamp(payload.get('timestamp')) if isinstance(payload, dict) else None
+    reason = str(payload.get('reason') or '').strip() if isinstance(payload, dict) else ''
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if not stamp or stamp > now or not reason or len(reason) > 500:
+        return {'error': 'Provide a valid past timestamp and a correction reason (up to 500 characters).'}, 400
+    try:
+        def correct(current):
+            logs = _attendance_records(current)
+            target = next((log for log in logs if log.get('id') == log_id), None)
+            if not target:
+                raise AttendanceRejected('Attendance record not found.', 404)
+            if target.get('type') != 'Time Out':
+                raise AttendanceRejected('Only Time Out records can be corrected here.', 400)
+            if occurrence({**target, 'timestamp': stamp.isoformat()}) != occurrence(target):
+                raise AttendanceRejected('The corrected time must be on the same Philippine date.', 400)
+            starts = [parse_timestamp(log.get('timestamp')) for log in logs
+                      if log.get('type') == 'Time In' and occurrence(log) == occurrence(target)]
+            if not starts or stamp < min(starts):
+                raise AttendanceRejected('Time Out cannot be before Time In.', 400)
+            target.setdefault('corrections', []).append({'timestamp': target.get('timestamp'),
+                'source': target.get('source', 'manual'), 'reason': reason,
+                'correctedBy': request.current_user.get('email'), 'correctedAt': now.isoformat()})
+            target.update({'timestamp': stamp.astimezone(datetime.timezone.utc).isoformat(), 'source': 'manual_correction'})
+            return logs
+        db.reference(ATTENDANCE_FILE).transaction(correct)
+        _invalidate_attendance_cache()
+        return {'success': True}
+    except AttendanceRejected as exc:
+        return {'error': str(exc)}, exc.status
+    except Exception:
+        return {'error': 'Attendance correction could not be saved. Please retry.'}, 503
+
+
+@app.route('/api/attendance/checklist', methods=['POST'])
+@token_required()
+def save_attendance_checklist():
+    if request.current_user.get('role') != 'admin':
+        return {'error': 'Only administrators can save an attendance checklist.'}, 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Provide a checklist.'}, 400
+    emails = data.get('emails')
+    event = str(data.get('event') or '').strip()
+    session = data.get('session')
+    stamp = parse_timestamp(data.get('timestamp'))
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if (not isinstance(emails, list) or not 1 <= len(emails) <= 150
+            or any(not isinstance(email, str) for email in emails)):
+        return {'error': 'Select between 1 and 150 registered accounts.'}, 400
+    if not event or len(event) > 160 or session not in ('Morning', 'Afternoon') or not stamp or stamp > now:
+        return {'error': 'Choose an event, session, and valid past Time In date and time.'}, 400
+    emails = list(dict.fromkeys(email.strip().lower() for email in emails))
+    try:
+        users = load_json(USERS_FILE, require_fresh=True)
+        known = {(user.get('email') or '').strip().lower() for user in users if isinstance(user, dict)}
+        if any(email not in known for email in emails):
+            return {'error': 'An account was not found. Refresh the roster and try again.'}, 400
+        schedules = load_json('attendance_schedules', require_fresh=True)
+        import uuid
+        proposed = [{'id': str(uuid.uuid4()), 'email': email, 'event': event, 'session': session,
+                     'type': 'Time In', 'timestamp': stamp.astimezone(datetime.timezone.utc).isoformat(),
+                     'source': 'checklist', 'recordedAt': now.isoformat(),
+                     'recordedBy': request.current_user.get('email', '')} for email in emails]
+        end = scheduled_end(proposed[0], schedules)
+        if end and stamp >= end:
+            return {'error': 'The Time In must be before this session ends. Enter the actual arrival time.'}, 400
+        def save(current):
+            logs = _attendance_records(current)
+            checked_in = {occurrence(log) for log in logs if log.get('type') == 'Time In'}
+            logs.extend(log for log in proposed if occurrence(log) not in checked_in)
+            return close_due_sessions(logs, schedules, now)
+        committed = _attendance_records(db.reference(ATTENDANCE_FILE).transaction(save))
+        proposed_ids = {log['id'] for log in proposed}
+        saved = sum(log.get('id') in proposed_ids for log in committed)
+        _invalidate_attendance_cache()
+        return {'success': True, 'savedCount': saved, 'alreadyRecordedCount': len(emails) - saved}
+    except Exception:
+        app.logger.exception('Attendance checklist could not be saved')
+        return {'error': 'Checklist could not be saved. Your selections are kept; please retry.'}, 503
+
+
 @app.route('/api/attendance', methods=['GET'])
 @token_required()
 def get_attendance():
-    logs = load_json(ATTENDANCE_FILE)
+    try:
+        logs = _reconcile_attendance()
+    except Exception:
+        app.logger.exception('Attendance read or automatic time-out failed')
+        return {'error': 'Attendance is temporarily unavailable. Please retry.'}, 503
     current_user = request.current_user or {}
     if current_user.get('role') == 'student':
         email = (current_user.get('email') or '').strip().lower()
@@ -3048,13 +3477,17 @@ def get_attendance():
     return {"attendance": logs}
 
 @app.route('/api/attendance', methods=['POST'])
-@require_role('admin', 'volunteer')
+@token_required()
 def add_attendance():
-    logs = load_json(ATTENDANCE_FILE)
-    new_log = request.json or {}
+    if request.current_user.get('role') not in ('admin', 'volunteer'):
+        return {'error': 'Only staff can record attendance.'}, 403
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return {'error': 'Provide an attendance record.'}, 400
+    new_log = dict(payload)
 
-    email = new_log.get('email', '').strip().lower()
-    event = new_log.get('event', '').strip()
+    email = str(new_log.get('email') or '').strip().lower()
+    event = str(new_log.get('event') or '').strip()
     log_type = new_log.get('type', 'Time In')
     session = new_log.get('session', 'Morning')
 
@@ -3071,51 +3504,59 @@ def add_attendance():
     if not any((user.get('email') or '').strip().lower() == email for user in users):
         return {"success": False, "error": "No registered account matches this QR code or email."}, 404
 
-    duplicate = any(
-        (log.get('email') or '').strip().lower() == email and
-        log.get('event') == event and
-        (log.get('session') or 'Morning') == session and
-        log.get('type') == log_type
-        for log in logs
-    )
-    if duplicate:
-        return {"success": False, "error": f"{log_type} is already recorded for {event} ({session})."}, 409
-
-    import datetime
-    new_log['email'] = email
-    new_log['event'] = event
-    new_log['type'] = log_type
-    new_log['session'] = session
-    new_log['timestamp'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-    # Validate: cannot Time Out without a prior Time In for the same event (and session if provided)
-    if log_type == 'Time Out':
-        has_time_in = any(
-            l.get('email') == email and
-            l.get('event') == event and
-            l.get('type') == 'Time In' and
-            (not session or not l.get('session') or l.get('session') == session)
-            for l in logs
-        )
-        if not has_time_in:
-            session_label = f" ({session})" if session else ""
-            return {"success": False, "error": f"Student has not timed in for {event}{session_label} yet."}, 400
-
     import uuid
-    new_log['id'] = str(uuid.uuid4())
-    logs.append(new_log)
-    save_json(ATTENDANCE_FILE, logs)
-    return {"success": True, "log": new_log}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    new_log = {'id': str(uuid.uuid4()), 'email': email, 'event': event, 'type': log_type,
+               'session': session, 'timestamp': now.isoformat(), 'source': 'manual',
+               'recordedBy': request.current_user.get('email', '')}
+    try:
+        schedules = load_json('attendance_schedules', require_fresh=True)
+        identity = occurrence(new_log)
+        end = scheduled_end(new_log, schedules)
+        if log_type == 'Time In' and end and now >= end:
+            return {'error': 'This session has ended. Ask an administrator to correct attendance.'}, 409
+        def add(current):
+            logs = close_due_sessions(_attendance_records(current), schedules, now)
+            same = [log for log in logs if occurrence(log) == identity]
+            if any(log.get('type') == log_type for log in same):
+                raise AttendanceRejected(f'{log_type} is already recorded for this session.', 409)
+            if log_type == 'Time Out' and not any(log.get('type') == 'Time In' for log in same):
+                raise AttendanceRejected('Record Time In for this session first.', 400)
+            return [*logs, new_log]
+        db.reference(ATTENDANCE_FILE).transaction(add)
+        _invalidate_attendance_cache()
+    except AttendanceRejected as exc:
+        return {'error': str(exc)}, exc.status
+    except Exception:
+        app.logger.exception('Attendance could not be saved')
+        return {'error': 'Attendance could not be saved. Please retry.'}, 503
+    return {'success': True, 'log': new_log, 'automaticTimeOutConfigured': end is not None}
 
 @app.route('/api/attendance/<log_id>', methods=['DELETE'])
-@require_role('admin', 'volunteer')
+@token_required()
 def delete_attendance(log_id):
-    logs = load_json(ATTENDANCE_FILE)
-    new_logs = [l for l in logs if l.get('id') != log_id]
-    if len(logs) == len(new_logs):
-        return {"error": "Attendance record not found."}, 404
-    save_json(ATTENDANCE_FILE, new_logs)
-    return {"success": True}
+    if request.current_user.get('role') not in ('admin', 'volunteer'):
+        return {'error': 'Only staff can delete attendance.'}, 403
+    try:
+        def remove(current):
+            logs = _attendance_records(current)
+            target = next((log for log in logs if log.get('id') == log_id), None)
+            if not target:
+                raise AttendanceRejected('Attendance record not found.', 404)
+            if target.get('source') == 'automatic':
+                for log in logs:
+                    if log.get('type') == 'Time In' and occurrence(log) == occurrence(target):
+                        log['suppressAutomaticTimeOut'] = True
+                        log['automaticTimeOutRemovedBy'] = request.current_user.get('email', '')
+            # Delete paired generated records too, so removing a mistaken scan is consistent.
+            return [log for log in logs if log.get('id') != log_id and log.get('timeInId') != log_id]
+        db.reference(ATTENDANCE_FILE).transaction(remove)
+        _invalidate_attendance_cache()
+    except AttendanceRejected as exc:
+        return {'error': str(exc)}, exc.status
+    except Exception:
+        return {'error': 'Attendance could not be deleted. Please retry.'}, 503
+    return {'success': True}
 
 @app.route('/api/announcements', methods=['GET'])
 def get_announcements():
@@ -3129,18 +3570,16 @@ def get_announcements():
 
 @app.route('/api/register-device', methods=['POST'])
 def register_device():
-    email = request.json.get('email')
-    token = request.json.get('token')
-    if not email or not token:
-        return {"error": "Missing email or token"}, 400
-        
-    users = load_json(USERS_FILE)
-    for u in users:
-        if u.get('email') == email:
-            u['fcm_token'] = token
-            save_json(USERS_FILE, users)
-            return {"success": True}
-    return {"error": "User not found"}, 404
+    caller = request.current_user or {}
+    data = request.get_json(silent=True) or {}
+    email = str(data.get('email') or '').strip().lower()
+    token = data.get('token')
+    if not email or not isinstance(token, str) or not token:
+        return {'error': 'Missing email or token'}, 400
+    if email != (caller.get('email') or '').strip().lower():
+        return {'error': 'You can register devices only for your account.'}, 403
+    _patch_user(email, {'fcm_token': token})
+    return {'success': True}
 
 @app.route('/api/announcements', methods=['POST'])
 @require_role('admin')
@@ -3388,40 +3827,42 @@ def delete_ticket(ticket_id):
     save_json(TICKETS_FILE, new_tickets)
     return jsonify({"success": True})
 
+def _inventory_with_defaults():
+    return inventory_with_defaults(load_json(INVENTORY_FILE, strict=True))
+
+
 @app.route('/api/inventory', methods=['GET'])
 def get_inventory():
-    inventory = load_json(INVENTORY_FILE) or []
-    default_items = [
-        {"id": 1, "name": "Yellow Pad Paper", "price": 200, "stock": 50, "iconType": "StickyNote", "color": "bg-yellow-100 text-yellow-600", "imageUrl": "/paper.jpg"},
-        {"id": 2, "name": "₱20 Mobile Load", "price": 200, "stock": 50, "iconType": "Smartphone", "color": "bg-indigo-100 text-indigo-600", "imageUrl": "/load20.png"},
-        {"id": 3, "name": "Drinks", "price": 150, "stock": 50, "iconType": "CupSoda", "color": "bg-cyan-100 text-cyan-600", "imageUrl": "/drinks.png"},
-        {"id": 4, "name": "Pen", "price": 100, "stock": 50, "iconType": "PenTool", "color": "bg-blue-100 text-blue-600", "imageUrl": "/pen.png"},
-        {"id": 5, "name": "Assorted Snacks", "price": 200, "stock": 50, "iconType": "Cookie", "color": "bg-orange-100 text-orange-600", "imageUrl": "/snacks.png"},
-        {"id": 6, "name": "₱10 Cash", "price": 100, "stock": 50, "iconType": "Banknote", "color": "bg-emerald-100 text-emerald-600", "imageUrl": "/10_pesos.png"}
-    ]
-    borders = [
-        {"id": "border_fire", "name": "Fire Streak Border", "price": 500, "stock": 99999, "itemType": "border", "iconType": "Flame", "color": "bg-orange-100 text-orange-600", "borderStyle": "fire"},
-        {"id": "border_cyber", "name": "Cyber Diamond Border", "price": 1000, "stock": 99999, "itemType": "border", "iconType": "Hexagon", "color": "bg-cyan-100 text-cyan-600", "borderStyle": "cyber"},
-        {"id": "border_gold", "name": "Gold Tier Border", "price": 1500, "stock": 99999, "itemType": "border", "iconType": "Crown", "color": "bg-yellow-100 text-yellow-600", "borderStyle": "gold"},
-        {"id": "border_shore", "name": "Ocean Shore Border", "price": 800, "stock": 99999, "itemType": "border", "iconType": "Waves", "color": "bg-blue-100 text-blue-600", "borderStyle": "shore"},
-        {"id": "border_nebula", "name": "Cosmic Nebula Border", "price": 1200, "stock": 99999, "itemType": "border", "iconType": "Sparkles", "color": "bg-purple-100 text-purple-600", "borderStyle": "nebula"}
-    ]
-    for item_def in default_items + borders:
-        if not any(str(i.get('id')) == str(item_def['id']) for i in inventory):
-            inventory.append(item_def)
-            
-    save_json(INVENTORY_FILE, inventory)
-    return {"inventory": inventory}
+    inventory = _inventory_with_defaults()
+    response = jsonify({'inventory': inventory, 'revision': _inventory_revision(inventory)})
+    response.headers['Cache-Control'] = 'no-store'
+    response.set_etag(_inventory_revision(inventory))
+    return response
 
 @app.route('/api/inventory', methods=['POST'])
 @require_role('admin')
 def add_update_inventory():
-    try:
-        new_inventory = request.json
-        save_json(INVENTORY_FILE, new_inventory)
-        return {"success": True, "inventory": new_inventory}
-    except Exception as e:
-        return {"error": str(e)}, 500
+    new_inventory = request.get_json(silent=True)
+    revision = request.headers.get('If-Match', '').strip('"')
+    if not isinstance(new_inventory, list) or any(not isinstance(item, dict) for item in new_inventory):
+        return {'error': 'Provide an inventory list.'}, 400
+    if not re.fullmatch(r'[a-f0-9]{64}', revision):
+        return {'error': 'Refresh inventory before saving edits.', 'code': 'inventory_revision_required'}, 412
+    ids = [str(item.get('id') or '') for item in new_inventory]
+    if any(not value for value in ids) or len(ids) != len(set(ids)):
+        return {'error': 'Each reward needs a unique ID.'}, 400
+    for item in new_inventory:
+        for field in ('price', 'stock'):
+            value = item.get(field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return {'error': 'Price and stock must be nonnegative whole numbers.'}, 400
+    def apply(current):
+        existing = inventory_with_defaults(current)
+        if _inventory_revision(existing) != revision and _inventory_revision(existing) != _inventory_revision(new_inventory):
+            raise ChangeRejected('Inventory changed while you were editing. Reload it and review your draft.', 412, 'inventory_changed')
+        return copy.deepcopy(new_inventory)
+    committed = _confirmed_transaction(INVENTORY_FILE, apply)
+    return {'success': True, 'inventory': committed, 'revision': _inventory_revision(committed)}
 
 @app.route('/api/purchases', methods=['GET'])
 @token_required(optional=False)
@@ -3429,7 +3870,7 @@ def get_purchases():
     caller = request.current_user or {}
     caller_role = caller.get('role', 'student')
     caller_email = (caller.get('email') or '').strip().lower()
-    purchases = load_json(PURCHASES_FILE) or []
+    purchases = [row for row in (load_json(PURCHASES_FILE) or []) if not row.get('voided')]
     if caller_role == 'admin':
         return {"purchases": purchases}
     # Students only retrieve their own purchase records
@@ -3438,138 +3879,57 @@ def get_purchases():
 @app.route('/api/purchases/<purchase_id>', methods=['DELETE'])
 @require_role('admin')
 def delete_purchase(purchase_id):
-    purchases = load_json(PURCHASES_FILE) or []
-    new_purchases = [p for p in purchases if str(p.get('id')) != str(purchase_id)]
-    save_json(PURCHASES_FILE, new_purchases)
-    return {"success": True}
+    def apply(current):
+        current = copy.deepcopy(current) if current is not None else []
+        for row in shop_records(current):
+            if str(row.get('id')) == str(purchase_id):
+                row['voided'] = True
+                row['voidedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        return current
+    _confirmed_transaction(PURCHASES_FILE, apply)
+    return {'success': True}
 
 @app.route('/api/inventory/purchase', methods=['POST'])
 @token_required(optional=False)
 def purchase_item():
-    try:
-        caller = request.current_user or {}
-        caller_role = caller.get('role', 'student')
-        caller_email = (caller.get('email') or '').strip().lower()
-
-        data = request.json or {}
-        user_email = (data.get('userEmail') or caller_email).strip().lower()
-        item_id = data.get('itemId')
-
-        # BOLA Defense: students cannot initiate purchases for another user
-        if caller_role != 'admin' and user_email != caller_email:
-            return jsonify({"error": "Forbidden. You cannot execute purchases on behalf of another user."}), 403
-        
-        if not user_email or item_id is None:
-            return {"error": "Missing userEmail or itemId"}, 400
-
-        inventory = load_json(INVENTORY_FILE) or []
-        default_items = [
-            {"id": 1, "name": "Yellow Pad Paper", "price": 200, "stock": 50, "iconType": "StickyNote", "color": "bg-yellow-100 text-yellow-600", "imageUrl": "/paper.jpg"},
-            {"id": 2, "name": "₱20 Mobile Load", "price": 200, "stock": 50, "iconType": "Smartphone", "color": "bg-indigo-100 text-indigo-600", "imageUrl": "/load20.png"},
-            {"id": 3, "name": "Drinks", "price": 150, "stock": 50, "iconType": "CupSoda", "color": "bg-cyan-100 text-cyan-600", "imageUrl": "/drinks.png"},
-            {"id": 4, "name": "Pen", "price": 100, "stock": 50, "iconType": "PenTool", "color": "bg-blue-100 text-blue-600", "imageUrl": "/pen.png"},
-            {"id": 5, "name": "Assorted Snacks", "price": 200, "stock": 50, "iconType": "Cookie", "color": "bg-orange-100 text-orange-600", "imageUrl": "/snacks.png"},
-            {"id": 6, "name": "₱10 Cash", "price": 100, "stock": 50, "iconType": "Banknote", "color": "bg-emerald-100 text-emerald-600", "imageUrl": "/10_pesos.png"}
-        ]
-        for item_def in default_items:
-            if not any(isinstance(i, dict) and str(i.get('id')) == str(item_def['id']) for i in inventory):
-                inventory.append(item_def)
-        save_json(INVENTORY_FILE, inventory)
-            
-        purchases = load_json(PURCHASES_FILE)
-        users = load_json(USERS_FILE)
-        
-        item = next((i for i in inventory if isinstance(i, dict) and str(i.get('id')) == str(item_id)), None)
-        if not item:
-            return {"error": "Item not found"}, 404
-            
-        if item.get('stock', 0) <= 0:
-            return {"error": "Out of stock"}, 400
-            
-        # Check user balance server-side
-        price = item.get('price', 0)
-        attendance = load_json(ATTENDANCE_FILE)
-        recitations = load_json(RECITATIONS_FILE)
-        
-        att_count = sum(1 for log in attendance if log.get('email') == user_email and log.get('type') == 'Time In')
-        rec_score = sum(r.get('score', 0) for r in recitations if r.get('studentEmail') == user_email)
-        spent_coins = sum(p.get('price', 0) for p in purchases if p.get('studentEmail') == user_email)
-        
-        total_earned = (att_count * 10) + (rec_score * 5)
-        current_balance = max(0, total_earned - spent_coins)
-        
-        user = next((u for u in users if u.get('email') == user_email), None)
-        is_admin = user and user.get('role') == 'admin'
-        if not is_admin and current_balance < price:
-            return {"error": f"Insufficient SHORE coins balance. You have {current_balance} coins, needed {price} coins."}, 400
-
-        # Deduct stock
-        item['stock'] -= 1
-        save_json(INVENTORY_FILE, inventory)
-        
-        if user and item.get('itemType') == 'border':
-            if 'ownedBorders' not in user:
-                user['ownedBorders'] = []
-            if item_id not in user['ownedBorders']:
-                user['ownedBorders'].append(item_id)
-            save_json(USERS_FILE, users)
-        
-        # Log purchase
-        import datetime
-        import uuid
-        new_purchase = {
-            "id": str(uuid.uuid4()),
-            "studentEmail": user_email,
-            "itemId": item_id,
-            "price": item.get('price'),
-            "timestamp": datetime.datetime.now().isoformat()
-        }
-        purchases.append(new_purchase)
-        save_json(PURCHASES_FILE, purchases)
-        
-        # Return updated user if available
-        safe_user = sanitize_user_record(user) if user else None
-        
-        return {"success": True, "purchase": new_purchase, "user": safe_user}
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return {"error": str(e)}, 500
+    caller = request.current_user or {}
+    caller_email = (caller.get('email') or '').strip().lower()
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return {'error': 'Provide a reward request.'}, 400
+    target = str(data.get('userEmail') or caller_email).strip().lower()
+    item_id = data.get('itemId')
+    # Older clients remain supported; current clients persist their request key for retries.
+    request_id = data.get('requestId') or secrets.token_hex(16)
+    if item_id is None or not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', request_id):
+        return {'error': 'Provide a reward and a valid request ID.'}, 400
+    timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    committed = _confirmed_transaction('/', lambda root: redeem(root, caller_email, target, item_id, request_id, timestamp),
+                                       invalidate=(INVENTORY_FILE, PURCHASES_FILE, USERS_FILE))
+    purchase = next(row for row in shop_records(committed.get(PURCHASES_FILE)) if row.get('id') == receipt_id(target, request_id))
+    user = next(row for row in shop_records(committed.get(USERS_FILE)) if (row.get('email') or '').strip().lower() == target)
+    return {'success': True, 'purchase': purchase, 'user': sanitize_user_record(user),
+            'item': next((row for row in shop_records(committed.get(INVENTORY_FILE)) if str(row.get('id')) == str(item_id)), None),
+            'balance': shop_balance(committed, target), 'requestId': request_id}
 
 @app.route('/api/inventory/equip', methods=['POST'])
 @token_required(optional=False)
 def equip_border():
-    try:
-        caller = request.current_user or {}
-        caller_role = caller.get('role', 'student')
-        caller_email = (caller.get('email') or '').strip().lower()
-
-        data = request.json or {}
-        user_email = (data.get('userEmail') or caller_email).strip().lower()
-        border_id = data.get('borderId')
-
-        # BOLA Defense: cannot modify another account's equipped cosmetics
-        if caller_role != 'admin' and user_email != caller_email:
-            return jsonify({"error": "Forbidden. You cannot equip borders on behalf of another user."}), 403
-        
-        users = load_json(USERS_FILE)
-        user = next((u for u in users if (u.get('email') or '').strip().lower() == user_email), None)
-        if not user:
-            return jsonify({"error": "User not found"}), 404
-
-        # Ownership validation: confirm cosmetic is in ownedBorders or unequipped (None)
-        if border_id is not None:
-            owned = user.get('ownedBorders', [])
-            if caller_role != 'admin' and border_id not in owned:
-                return jsonify({"error": "Forbidden. You do not own this avatar border."}), 403
-            
-        user['equippedBorder'] = border_id
-        save_json(USERS_FILE, users)
-        
-        safe_user = sanitize_user_record(user)
-        return jsonify({"success": True, "user": safe_user})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    caller = request.current_user or {}
+    actor_email = (caller.get('email') or '').strip().lower()
+    data = request.get_json(silent=True) or {}
+    target = str(data.get('userEmail') or actor_email).strip().lower()
+    border = data.get('borderId')
+    def apply(user, accounts):
+        actor = next((row for row in accounts if (row.get('email') or '').strip().lower() == actor_email), None)
+        if not actor or (actor.get('role') != 'admin' and target != actor_email):
+            raise ChangeRejected('You cannot equip borders for this account.', 403)
+        if border is not None and border not in user.get('ownedBorders', []) and actor.get('role') != 'admin':
+            raise ChangeRejected('You do not own this avatar border.', 403)
+        user['equippedBorder'] = border
+        return user
+    user = _mutate_user(target, apply)
+    return {'success': True, 'user': sanitize_user_record(user)}
 
 
 @app.route('/api/generate-pdf', methods=['POST'])
@@ -3621,15 +3981,7 @@ def handle_generate_pdf():
             return {"error": "No tracker data available in database."}, 404
 
         if data.get('schemaVersion') == 2 and caller_role == 'student':
-            caller_email = (caller.get('email') or '').strip().lower()
-            normalized_name = _normalize_tracker_name(caller_name)
-            own_record = next((
-                (key, value) for key, value in data.get('pre', {}).items()
-                if isinstance(value, dict) and (
-                    ((value.get('email') or '').strip().lower() == caller_email and caller_email)
-                    or (not value.get('email') and _normalize_tracker_name(value.get('name')) == normalized_name)
-                )
-            ), None)
+            own_record = _own_tracker_record(data.get('pre', {}), caller)
             if not own_record:
                 return jsonify({"error": "No published pre-test result was found for this account."}), 404
             student_name = own_record[0]
@@ -3663,6 +4015,9 @@ def handle_generate_pdf():
     except Exception as e:
         print(f"Error generating PDF: {e}")
         return {"error": str(e)}, 500
+
+if os.environ.get('ATTENDANCE_AUTO_TIMEOUT_WORKER', '1') != '0':
+    threading.Thread(target=_attendance_timeout_worker, daemon=True, name='attendance-timeout').start()
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
