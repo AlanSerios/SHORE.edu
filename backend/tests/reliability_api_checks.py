@@ -206,5 +206,23 @@ class ReliabilityTests(unittest.TestCase):
             config['post_worker_init'](object())
             start.assert_called_once()
 
+    def test_production_origin_receives_cors_headers(self):
+        response = self.call('get', '/api/health', headers={'Origin': 'https://shore-edu.vercel.app'})
+        self.assertEqual(response.headers.get('Access-Control-Allow-Origin'), 'https://shore-edu.vercel.app')
+        self.assertEqual(response.headers.get('Access-Control-Allow-Credentials'), 'true')
+
+    def test_inventory_preflight_allows_revision_and_auth_headers(self):
+        response = self.call('options', '/api/inventory', headers={
+            'Origin': 'https://shore-edu.vercel.app', 'Access-Control-Request-Method': 'POST',
+            'Access-Control-Request-Headers': 'authorization, content-type, if-match'})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('if-match', response.headers['Access-Control-Allow-Headers'].lower())
+        self.assertEqual(response.headers['Access-Control-Allow-Origin'], 'https://shore-edu.vercel.app')
+
+    def test_unapproved_origin_has_no_cors_and_cannot_write(self):
+        headers = {'Origin': 'https://unapproved.example.test'}
+        self.assertIsNone(self.call('get', '/api/health', headers=headers).headers.get('Access-Control-Allow-Origin'))
+        self.assertEqual(self.call('post', '/api/inventory', 'admin@example.test', headers=headers, json=[]).status_code, 403)
+
 
 if __name__ == '__main__': unittest.main()

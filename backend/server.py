@@ -74,7 +74,7 @@ def is_allowed_origin(origin: str) -> bool:
             return True
     return False
 
-CORS(app, origins=is_allowed_origin, supports_credentials=True)
+CORS(app, origins=[re.compile(pattern, re.IGNORECASE) for pattern in ALLOWED_ORIGIN_PATTERNS], supports_credentials=True)
 
 @app.before_request
 def csrf_defense_middleware():
